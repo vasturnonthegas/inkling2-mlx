@@ -149,8 +149,8 @@ class Model(nn.Module):
         h = self.get_input_embeddings(input_ids, pixel_values, **kwargs).inputs_embeds
         return self.language_model(inputs_embeds=h, cache=cache, **kwargs)
 
-    def make_cache(self):
-        return self.language_model.make_cache()
+    def make_cache(self, *args, **kwargs):
+        return self.language_model.make_cache(*args, **kwargs)
 
     def shard(self, group=None):
         self.language_model.shard(group)

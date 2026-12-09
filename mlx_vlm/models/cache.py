@@ -355,7 +355,7 @@ class QuantizedKVCache(_BaseCache):
                 return mx.concatenate([x, new_x], axis=-2)
 
             if self.keys is not None:
-                if prev % self.step != 0:
+                if prev < self.keys[0].shape[2]:
                     self.keys, self.values = tree_map(
                         lambda x: x[..., :prev, :], (self.keys, self.values)
                     )
@@ -504,30 +504,129 @@ class KVCache(_BaseCache):
         self.keys = None
         self.values = None
         self.offset = 0
+        self._reserved_capacity = 0
+
+    def _ensure_capacity(
+        self,
+        batch_size: int,
+        n_kv_heads: int,
+        k_head_dim: int,
+        v_head_dim: int,
+        k_dtype,
+        v_dtype,
+        needed: int,
+    ) -> None:
+        if self.keys is not None and needed <= self.keys.shape[2]:
+            return
+        step = max(1, int(self.step))
+        reserved = int(getattr(self, "_reserved_capacity", 0))
+        if self.keys is None:
+            target_needed = max(needed, reserved)
+            capacity = ((target_needed + step - 1) // step) * step
+            self.keys = mx.zeros(
+                (batch_size, n_kv_heads, capacity, k_head_dim), k_dtype
+            )
+            self.values = mx.zeros(
+                (batch_size, n_kv_heads, capacity, v_head_dim), v_dtype
+            )
+            return
+
+        prev = self.offset
+        target_needed = max(needed, reserved)
+        capacity = ((target_needed + step - 1) // step) * step
+        new_k = mx.zeros((batch_size, n_kv_heads, capacity, k_head_dim), k_dtype)
+        new_v = mx.zeros((batch_size, n_kv_heads, capacity, v_head_dim), v_dtype)
+        copy_len = min(prev, self.keys.shape[2])
+        if copy_len > 0:
+            new_k[..., :copy_len, :] = self.keys[..., :copy_len, :]
+            new_v[..., :copy_len, :] = self.values[..., :copy_len, :]
+        self.keys, self.values = new_k, new_v
+
+    def reserve(
+        self,
+        min_capacity: int,
+        *,
+        batch_size: int = 1,
+        n_kv_heads: Optional[int] = None,
+        k_head_dim: Optional[int] = None,
+        v_head_dim: Optional[int] = None,
+        dtype=None,
+    ):
+        capacity = max(self.offset, int(min_capacity))
+        if self.step > 0:
+            capacity = ((capacity + self.step - 1) // self.step) * self.step
+        self._reserved_capacity = max(
+            int(getattr(self, "_reserved_capacity", 0)), capacity
+        )
+        if self.keys is None:
+            if (
+                n_kv_heads is not None
+                and k_head_dim is not None
+                and dtype is not None
+                and capacity > 0
+            ):
+                v_dim = k_head_dim if v_head_dim is None else v_head_dim
+                self.keys = mx.zeros(
+                    (batch_size, n_kv_heads, capacity, k_head_dim), dtype=dtype
+                )
+                self.values = mx.zeros(
+                    (batch_size, n_kv_heads, capacity, v_dim), dtype=dtype
+                )
+                return self.keys, self.values
+            return ()
+        if capacity <= self.keys.shape[2]:
+            return ()
+        new_k = mx.zeros(
+            (*self.keys.shape[:2], capacity, self.keys.shape[3]),
+            dtype=self.keys.dtype,
+        )
+        new_v = mx.zeros(
+            (*self.values.shape[:2], capacity, self.values.shape[3]),
+            dtype=self.values.dtype,
+        )
+        copy_len = min(self.offset, self.keys.shape[2])
+        if copy_len > 0:
+            new_k[..., :copy_len, :] = self.keys[..., :copy_len, :]
+            new_v[..., :copy_len, :] = self.values[..., :copy_len, :]
+        self.keys, self.values = new_k, new_v
+        return self.keys, self.values
 
     def update_and_fetch(self, keys, values):
         prev = self.offset
-        if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
-            B, n_kv_heads, _, k_head_dim = keys.shape
-            v_head_dim = values.shape[3]
-            n_steps = (self.step + keys.shape[2] - 1) // self.step
-            k_shape = (B, n_kv_heads, n_steps * self.step, k_head_dim)
-            v_shape = (B, n_kv_heads, n_steps * self.step, v_head_dim)
-            new_k = mx.zeros(k_shape, keys.dtype)
-            new_v = mx.zeros(v_shape, values.dtype)
-            if self.keys is not None:
-                if prev % self.step != 0:
-                    self.keys = self.keys[..., :prev, :]
-                    self.values = self.values[..., :prev, :]
-                self.keys = mx.concatenate([self.keys, new_k], axis=2)
-                self.values = mx.concatenate([self.values, new_v], axis=2)
-            else:
-                self.keys, self.values = new_k, new_v
+        end = prev + keys.shape[2]
+        self._ensure_capacity(
+            keys.shape[0],
+            keys.shape[1],
+            keys.shape[3],
+            values.shape[3],
+            keys.dtype,
+            values.dtype,
+            end,
+        )
+        self.offset = end
+        self.keys[..., prev:end, :] = keys
+        self.values[..., prev:end, :] = values
+        return self.keys[..., :end, :], self.values[..., :end, :]
 
-        self.offset += keys.shape[2]
-        self.keys[..., prev : self.offset, :] = keys
-        self.values[..., prev : self.offset, :] = values
-        return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
+    def update_with_zero_slot(self, keys, values):
+        """Append ``keys``/``values`` and zero the trailing sink slot in place."""
+        prev = self.offset
+        end = prev + keys.shape[2]
+        self._ensure_capacity(
+            keys.shape[0],
+            keys.shape[1],
+            keys.shape[3],
+            values.shape[3],
+            keys.dtype,
+            values.dtype,
+            end + 1,
+        )
+        self.offset = end
+        self.keys[..., prev:end, :] = keys
+        self.values[..., prev:end, :] = values
+        self.keys[..., end : end + 1, :] = 0
+        self.values[..., end : end + 1, :] = 0
+        return self.keys[..., : end + 1, :], self.values[..., : end + 1, :]
 
     def size(self):
         return self.offset
@@ -548,35 +647,9 @@ class KVCache(_BaseCache):
         self.offset = 0 if self.keys is None else self.keys.shape[2]
 
     def prefix_cache_reserve(self, min_capacity_tokens):
-        if self.keys is None or self.values is None:
+        if self.keys is not None and self.offset > self.keys.shape[2]:
             return ()
-        capacity = max(self.offset, int(min_capacity_tokens))
-        if self.step > 0:
-            capacity = ((capacity + self.step - 1) // self.step) * self.step
-        if capacity <= self.keys.shape[2]:
-            return ()
-        pad_tokens = capacity - self.keys.shape[2]
-        self.keys = mx.concatenate(
-            [
-                self.keys,
-                mx.zeros(
-                    (*self.keys.shape[:2], pad_tokens, self.keys.shape[3]),
-                    dtype=self.keys.dtype,
-                ),
-            ],
-            axis=2,
-        )
-        self.values = mx.concatenate(
-            [
-                self.values,
-                mx.zeros(
-                    (*self.values.shape[:2], pad_tokens, self.values.shape[3]),
-                    dtype=self.values.dtype,
-                ),
-            ],
-            axis=2,
-        )
-        return self.keys, self.values
+        return self.reserve(min_capacity_tokens)
 
     def is_trimmable(self):
         return True
@@ -942,16 +1015,22 @@ class RotatingKVCache(_BaseCache):
         if getattr(self, "_slack_mode", False):
             keys, values = self.state
             idx = 0 if keys is None else int(keys.shape[2])
-            return {
-                "state": (keys, values),
-                "meta_state": tuple(
-                    map(str, (self.keep, self.max_size, self.offset, idx))
-                ),
-            }
-        return {"state": (self.keys, self.values), "meta_state": self.meta_state}
+            meta_state = tuple(map(str, (self.keep, self.max_size, self.offset, idx)))
+        else:
+            keys, values = self.keys, self.values
+            meta_state = self.meta_state
+        return {
+            "state": (
+                None if keys is None else keys[:],
+                None if values is None else values[:],
+            ),
+            "meta_state": meta_state,
+        }
 
     def prefix_cache_restore(self, snapshot):
-        self.keys, self.values = snapshot["state"]
+        k, v = snapshot["state"]
+        self.keys = None if k is None else k[:]
+        self.values = None if v is None else v[:]
         self.meta_state = snapshot["meta_state"]
         self._slack_mode = False
         self._speculation = None
@@ -1658,6 +1737,44 @@ class CacheList(_BaseCache):
 
     def __getitem__(self, idx):
         return self.caches[idx]
+
+    @property
+    def offset(self):
+        if not self.caches:
+            return 0
+        off = getattr(self.caches[0], "offset", 0)
+        if isinstance(off, mx.array):
+            return int(off.max().item()) if off.size else 0
+        return int(off or 0)
+
+    def reserve(self, min_capacity: int, **kwargs):
+        targets = []
+        for c in self.caches:
+            fn = getattr(c, "reserve", None)
+            if callable(fn):
+                res = fn(min_capacity, **kwargs)
+                if res:
+                    targets.extend(res if isinstance(res, (list, tuple)) else [res])
+        return tuple(targets)
+
+    def prefix_cache_snapshot(self):
+        return [
+            (
+                c.prefix_cache_snapshot()
+                if callable(getattr(c, "prefix_cache_snapshot", None))
+                else {"state": c.state, "meta_state": c.meta_state}
+            )
+            for c in self.caches
+        ]
+
+    def prefix_cache_restore(self, snapshot):
+        for c, snap in zip(self.caches, snapshot):
+            restore = getattr(c, "prefix_cache_restore", None)
+            if callable(restore):
+                restore(snap)
+            else:
+                c.state = snap["state"]
+                c.meta_state = snap["meta_state"]
 
     def is_trimmable(self):
         return all(c.is_trimmable() for c in self.caches)

@@ -55,6 +55,9 @@ class TextConfig(BaseModelConfig):
     # as in Transformers and vLLM. None uses the checkpoint's num_passes. The
     # INKLING2_LOOP_PASSES environment variable sets it for every entry point.
     loop_num_passes: Optional[int] = None
+    # Optional KV cache quantization for global attention layers (4 or 8 bits).
+    kv_bits: Optional[int] = None
+    kv_group_size: int = 64
 
     def __post_init__(self):
         if isinstance(self.loop_config, dict):

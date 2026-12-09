@@ -488,6 +488,10 @@ def generate_step(
         should_chunk = (
             prefill_step_size is not None and inputs_embeds.shape[1] > 1
         ) or bool(checkpoint_lengths)
+        if quantized_kv_start == 0 and any(
+            isinstance(entry, cache.CacheList) for entry in prompt_cache
+        ):
+            quantize_cache_fn(prompt_cache)
         if prefill_step_size is not None and should_chunk:
             # Chunked prefill with embeddings
             total_tokens = inputs_embeds.shape[1]

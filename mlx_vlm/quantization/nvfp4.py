@@ -1,5 +1,7 @@
 """NVFP4 linears with global weight scales and optional AWQ input scales."""
 
+from typing import Optional
+
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_map_with_path
@@ -88,31 +90,31 @@ class ScaledQuantizedSwitchLinear(ScaledQuantizedLinear):
     def num_experts(self):
         return self.weight.shape[0]
 
-    def _gpu_global_scale(self):
-        if (
-            mx.default_device() != mx.gpu
-            or "pre_quant_scale" in self
-            or self.global_scale.size not in (1, self.num_experts)
-        ):
+    def qmm_global_scale(self) -> Optional[mx.array]:
+        """Cached per-expert tensor absmax factor for GPU gather_qmm."""
+        raw_scale = self.global_scale
+        if raw_scale.size not in (1, self.num_experts) or "pre_quant_scale" in self:
             return None
-        scale = self.global_scale
-        n_experts = self.num_experts
-        cached = vars(self).get("_gpu_factor_cache")
-        if cached is not None and cached[0] is scale and cached[1] == n_experts:
-            return cached[2]
-        # The GPU kernel accepts one tensor absmax per expert. Keep its
-        # scaling inside the projection before rounding to the input dtype.
-        s32 = scale.astype(mx.float32)
-        factor = (
-            2688.0 / s32 if self._scale_name == "weight_global_scale" else 2688.0 * s32
-        )
-        factor = mx.broadcast_to(factor.reshape(-1), (n_experts,))
-        object.__setattr__(self, "_gpu_factor_cache", (scale, n_experts, factor))
-        return factor
+        cached = vars(self).get("_qmm_global_scale_cache")
+        if cached is None or cached[0] is not raw_scale:
+            scale = raw_scale.astype(mx.float32)
+            factor = (
+                2688.0 / scale
+                if self._scale_name == "weight_global_scale"
+                else 2688.0 * scale
+            )
+            factor = mx.contiguous(
+                mx.broadcast_to(factor.reshape(-1), (self.num_experts,))
+            )
+            cached = (raw_scale, factor)
+            object.__setattr__(self, "_qmm_global_scale_cache", cached)
+        return cached[1]
 
     def __call__(self, x, indices, sorted_indices=False):
-        factor = self._gpu_global_scale()
+        factor = self.qmm_global_scale() if mx.default_device() == mx.gpu else None
         if factor is not None:
+            # The GPU kernel accepts one tensor absmax per expert. Keep its
+            # scaling inside the projection before rounding to the input dtype.
             output = mx.gather_qmm(
                 x,
                 self.weight,

@@ -72,6 +72,10 @@ from mlx_vlm.models.cache import (
 )
 from mlx_vlm.models.deepseek_v41.language import DeepseekV41Cache
 from mlx_vlm.models.hy_v4.cache import HyV4KVCache
+from mlx_vlm.models.inkling2.kv_cache import (
+    InklingPagedKVCache,
+    InklingQuantizedKVCache,
+)
 from mlx_vlm.models.minimax_m3_vl.language import (
     MiniMaxM3BatchKVCache,
     MiniMaxM3KVCache,
@@ -2467,6 +2471,9 @@ def sample(name, length=0):
         ),
         "ChunkedKVCache": lambda: C.ChunkedKVCache(8),
         "DeepseekV41Cache": lambda: DeepseekV41Cache(1),
+        "InklingQuantizedKVCache": lambda: InklingQuantizedKVCache(
+            group_size=32, bits=4
+        ),
         "LatentCache": LatentCache,
         "PoolingCache": lambda: C.PoolingCache(2),
         "RingSlidingKVCache": lambda: RingSlidingKVCache(max(16, length)),
@@ -2499,6 +2506,9 @@ def sample(name, length=0):
         cache.update_latent(keys, keys * 2)
         cache.update_index(keys[:, 0] * 3)
         cache.offset = length
+    elif name in ("InklingPagedKVCache", "InklingQuantizedKVCache"):
+        k32 = mx.ones((1, 1, length, 32), mx.bfloat16)
+        cache.update(k32, k32 * 2)
     elif name in ("SimpleKVCache", "MiniMaxM3KVCache"):
         cache.update_and_fetch(keys, keys * 2)
         if name == "MiniMaxM3KVCache":
