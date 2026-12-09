@@ -78,7 +78,20 @@ def _build_mini_model(seed: int = 7):
     for k, v in tree_flatten(model.parameters()):
         if not isinstance(v, mx.array) or not mx.issubdtype(v.dtype, mx.floating):
             continue
-        dt = mx.float32 if any(s in k for s in ("forget_weight", "gain_weight", "e_score_correction_bias", ".query", "message_queries")) else mx.bfloat16
+        dt = (
+            mx.float32
+            if any(
+                s in k
+                for s in (
+                    "forget_weight",
+                    "gain_weight",
+                    "e_score_correction_bias",
+                    ".query",
+                    "message_queries",
+                )
+            )
+            else mx.bfloat16
+        )
         arr = (mx.random.normal(v.shape) * 0.15).astype(dt)
         flat.append((k, arr))
     model.load_weights(flat, strict=True)
@@ -95,17 +108,59 @@ def _write_checkpoint(dest: Path, model: Model, config: dict) -> Path:
 
 
 def test_classify_inkling_module_distinguishes_router_from_gate_proj():
-    assert classify_inkling_module("language_model.model.layers.5.self_attn.k_sconv.weight_proj") == "sconv.weight_proj"
-    assert classify_inkling_module("language_model.model.layers.11.self_attn.v_sconv.weight_proj.weight") == "sconv.weight_proj"
-    assert classify_inkling_module("language_model.model.layers.6.controllers.attn.down_weight") == "loop_gate"
-    assert classify_inkling_module("language_model.model.message_queries") == "loop_gate"
-    assert classify_inkling_module("language_model.model.layers.0.mlp.gate_weight") == "router"
-    assert classify_inkling_module("language_model.model.layers.0.mlp.e_score_correction_bias") == "router"
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.5.self_attn.k_sconv.weight_proj"
+        )
+        == "sconv.weight_proj"
+    )
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.11.self_attn.v_sconv.weight_proj.weight"
+        )
+        == "sconv.weight_proj"
+    )
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.6.controllers.attn.down_weight"
+        )
+        == "loop_gate"
+    )
+    assert (
+        classify_inkling_module("language_model.model.message_queries") == "loop_gate"
+    )
+    assert (
+        classify_inkling_module("language_model.model.layers.0.mlp.gate_weight")
+        == "router"
+    )
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.0.mlp.e_score_correction_bias"
+        )
+        == "router"
+    )
     # Critical non-matches: MLP gate_proj and attention gate_proj must NEVER match router!
-    assert classify_inkling_module("language_model.model.layers.0.self_attn.gate_proj") is None
-    assert classify_inkling_module("language_model.model.layers.0.mlp.switch_mlp.gate_proj") is None
-    assert classify_inkling_module("language_model.model.layers.0.self_attn.q_proj") is None
-    assert classify_inkling_module("language_model.model.layers.0.self_attn.sink_proj", extra_sensitive=("sink_proj",)) == "extra_sensitive"
+    assert (
+        classify_inkling_module("language_model.model.layers.0.self_attn.gate_proj")
+        is None
+    )
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.0.mlp.switch_mlp.gate_proj"
+        )
+        is None
+    )
+    assert (
+        classify_inkling_module("language_model.model.layers.0.self_attn.q_proj")
+        is None
+    )
+    assert (
+        classify_inkling_module(
+            "language_model.model.layers.0.self_attn.sink_proj",
+            extra_sensitive=("sink_proj",),
+        )
+        == "extra_sensitive"
+    )
 
 
 @pytest.mark.parametrize("bits", [4, 6])
@@ -129,7 +184,9 @@ def test_export_mixed_bf16_sensitive_4bit_and_6bit(tmp_path, bits):
     # Global layers 1 & 3 keep sconv.weight_proj in BF16 nn.Linear
     for g_idx in (1, 3):
         for conv_name in ("k_sconv", "v_sconv"):
-            wp = getattr(reloaded.language_model.model.layers[g_idx].self_attn, conv_name).weight_proj
+            wp = getattr(
+                reloaded.language_model.model.layers[g_idx].self_attn, conv_name
+            ).weight_proj
             assert type(wp) is nn.Linear
             assert wp.weight.dtype == mx.bfloat16
     # Loop controllers keep forget/gain in FP32 and down in BF16
@@ -139,7 +196,10 @@ def test_export_mixed_bf16_sensitive_4bit_and_6bit(tmp_path, bits):
     assert ctrl.down_weight.dtype == mx.bfloat16
     # Router weights stay floating
     assert reloaded.language_model.model.layers[0].mlp.gate_weight.dtype == mx.bfloat16
-    assert reloaded.language_model.model.layers[0].mlp.e_score_correction_bias.dtype == mx.float32
+    assert (
+        reloaded.language_model.model.layers[0].mlp.e_score_correction_bias.dtype
+        == mx.float32
+    )
     # Attention, embed, lm_head, and experts are affine at `bits`
     assert isinstance(reloaded.language_model.lm_head, nn.QuantizedLinear)
     assert reloaded.language_model.lm_head.bits == bits
@@ -182,6 +242,7 @@ def test_export_mixed_8bit_sensitive(tmp_path):
 
 def test_export_from_nvfp4_mxfp8_and_strip_vision(tmp_path):
     model, config = _build_mini_model()
+
     # Simulate an Inkling-2-Mini-4bit style source: NVFP4 experts on layers 0..1, MXFP8 on 2..3, 4-bit sconv.weight_proj
     def src_pred(path, mod):
         if "vision_tower" in path or not hasattr(mod, "to_quantized"):
@@ -199,7 +260,9 @@ def test_export_from_nvfp4_mxfp8_and_strip_vision(tmp_path):
         sm = model.language_model.model.layers[l_idx].mlp.switch_mlp
         for pname in ("gate_proj", "up_proj", "down_proj"):
             sm[pname] = ScaledQuantizedSwitchLinear(
-                sm[pname], mx.array([1.2, 0.8, 1.5, 0.9], dtype=mx.float32), "weight_scale_2"
+                sm[pname],
+                mx.array([1.2, 0.8, 1.5, 0.9], dtype=mx.float32),
+                "weight_scale_2",
             )
     mx.eval(model.parameters())
 
@@ -227,8 +290,22 @@ def test_export_from_nvfp4_mxfp8_and_strip_vision(tmp_path):
 
     out_with_vis = tmp_path / "out-6b-vis"
     out_text_only = tmp_path / "out-6b-text"
-    export_inkling2_mixed(src_dir, out_with_vis, bits=6, group_size=64, sensitive_precision="bf16", strip_vision=False)
-    export_inkling2_mixed(src_dir, out_text_only, bits=6, group_size=64, sensitive_precision="bf16", strip_vision=True)
+    export_inkling2_mixed(
+        src_dir,
+        out_with_vis,
+        bits=6,
+        group_size=64,
+        sensitive_precision="bf16",
+        strip_vision=False,
+    )
+    export_inkling2_mixed(
+        src_dir,
+        out_text_only,
+        bits=6,
+        group_size=64,
+        sensitive_precision="bf16",
+        strip_vision=True,
+    )
 
     m_vis = load_model(out_with_vis)
     m_txt = load_model(out_text_only)
@@ -263,7 +340,14 @@ def test_stage_ollama_manifest_and_export_with_mtp(tmp_path):
     model, config = _build_mini_model()
     weights = dict(tree_flatten(model.parameters()))
     blobs = tmp_path / "ollama" / "blobs"
-    manifest_dir = tmp_path / "ollama" / "manifests" / "registry.ollama.ai" / "library" / "inkling-mini-test"
+    manifest_dir = (
+        tmp_path
+        / "ollama"
+        / "manifests"
+        / "registry.ollama.ai"
+        / "library"
+        / "inkling-mini-test"
+    )
     blobs.mkdir(parents=True, exist_ok=True)
     manifest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -304,16 +388,30 @@ def test_stage_ollama_manifest_and_export_with_mtp(tmp_path):
 
     cfg_blob = blobs / "sha256-config"
     cfg_blob.write_text(json.dumps(config), encoding="utf-8")
-    layers.append({"mediaType": "application/vnd.ollama.image.json", "digest": "sha256:config", "name": "config.json"})
+    layers.append(
+        {
+            "mediaType": "application/vnd.ollama.image.json",
+            "digest": "sha256:config",
+            "name": "config.json",
+        }
+    )
 
     tc_blob = blobs / "sha256-tc"
     tc_blob.write_text(json.dumps({"bos_token": "<s>"}), encoding="utf-8")
-    layers.append({"mediaType": "application/vnd.ollama.image.json", "digest": "sha256:tc", "name": "tokenizer_config.json"})
+    layers.append(
+        {
+            "mediaType": "application/vnd.ollama.image.json",
+            "digest": "sha256:tc",
+            "name": "tokenizer_config.json",
+        }
+    )
 
     tpl_src = tmp_path / "chat_template.jinja"
     tpl_src.write_text("{{ messages }}", encoding="utf-8")
 
-    (manifest_dir / "latest").write_text(json.dumps({"schemaVersion": 2, "layers": layers}), encoding="utf-8")
+    (manifest_dir / "latest").write_text(
+        json.dumps({"schemaVersion": 2, "layers": layers}), encoding="utf-8"
+    )
 
     staged = stage_ollama_inkling2_checkpoint(
         "inkling-mini-test:latest",
@@ -323,16 +421,22 @@ def test_stage_ollama_manifest_and_export_with_mtp(tmp_path):
         include_mtp=True,
         chat_template_from=tpl_src,
     )
-    assert (staged / "chat_template.jinja").read_text(encoding="utf-8") == "{{ messages }}"
+    assert (staged / "chat_template.jinja").read_text(
+        encoding="utf-8"
+    ) == "{{ messages }}"
     assert (staged / "mtp.safetensors").is_file()
     mtp_loaded = mx.load(str(staged / "mtp.safetensors"))
     assert "fuse_weight" in mtp_loaded and "draft.fuse_weight" not in mtp_loaded
 
-    idx_data = json.loads((staged / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    idx_data = json.loads(
+        (staged / "model.safetensors.index.json").read_text(encoding="utf-8")
+    )
     assert not any(k.startswith("model.visual.") for k in idx_data["weight_map"])
 
     out = tmp_path / "exported"
-    res = export_inkling2_mixed(staged, out, bits=6, group_size=64, strip_vision=True, include_mtp=True)
+    res = export_inkling2_mixed(
+        staged, out, bits=6, group_size=64, strip_vision=True, include_mtp=True
+    )
     assert (out / "mtp.safetensors").is_file()
     assert res.strip_vision is True
     reloaded = load_model(out)
@@ -344,8 +448,12 @@ def test_6bit_beats_4bit_logprob_parity_on_mini_model(tmp_path):
     src = _write_checkpoint(tmp_path / "src", model, config)
     out4 = tmp_path / "out4"
     out6 = tmp_path / "out6"
-    export_inkling2_mixed(src, out4, bits=4, group_size=64, sensitive_precision="bf16", strip_vision=True)
-    export_inkling2_mixed(src, out6, bits=6, group_size=64, sensitive_precision="bf16", strip_vision=True)
+    export_inkling2_mixed(
+        src, out4, bits=4, group_size=64, sensitive_precision="bf16", strip_vision=True
+    )
+    export_inkling2_mixed(
+        src, out6, bits=6, group_size=64, sensitive_precision="bf16", strip_vision=True
+    )
 
     m4 = load_model(out4)
     m6 = load_model(out6)

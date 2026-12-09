@@ -427,8 +427,8 @@ def test_selective_sidecar_load_drafter(tmp_path, monkeypatch):
             return SimpleNamespace(config=SimpleNamespace(model_type="inkling2_dspark"))
 
     (sidecar / "mtp.safetensors").write_bytes(b"")
-    import mlx_vlm.utils as utils_mod
     import mlx_vlm.speculative.drafters as drafters_mod
+    import mlx_vlm.utils as utils_mod
 
     monkeypatch.setattr(utils_mod, "get_model_path", fake_get_model_path)
     monkeypatch.setattr(drafters_mod, "get_mtp_splitter", lambda **kw: FakeSplitter())

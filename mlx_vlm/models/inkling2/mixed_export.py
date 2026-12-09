@@ -26,7 +26,14 @@ from mlx.utils import tree_flatten, tree_map_with_path, tree_unflatten
 
 from ...quant_utils import compute_bits_per_weight, get_total_parameters
 from ...quantization.nvfp4 import ScaledQuantizedLinear, ScaledQuantizedSwitchLinear
-from ...utils import get_model_path, load_config, load_model, save_config, save_weights, skip_multimodal_module
+from ...utils import (
+    get_model_path,
+    load_config,
+    load_model,
+    save_config,
+    save_weights,
+    skip_multimodal_module,
+)
 from ..switch_layers import QuantizedSwitchLinear, SwitchLinear
 
 SUPPORTED_BASE_BITS = (4, 6, 8)
@@ -68,7 +75,9 @@ def _find_cached_chat_template() -> Optional[Path]:
     hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
     if not hub_dir.is_dir():
         return None
-    candidates = sorted(hub_dir.glob("models--*Inkling*/snapshots/*/chat_template.jinja"))
+    candidates = sorted(
+        hub_dir.glob("models--*Inkling*/snapshots/*/chat_template.jinja")
+    )
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -80,7 +89,11 @@ def _resolve_ollama_manifest(
     ollama_root: Optional[Union[str, Path]] = None,
 ) -> Tuple[Path, Path]:
     """Resolve an Ollama tag or manifest path to ``(manifest_path, blobs_dir)``."""
-    root = Path(ollama_root).expanduser() if ollama_root else Path.home() / ".ollama" / "models"
+    root = (
+        Path(ollama_root).expanduser()
+        if ollama_root
+        else Path.home() / ".ollama" / "models"
+    )
     ref_path = Path(model_ref).expanduser()
     if ref_path.is_file():
         # Infer blobs directory by walking up from .../manifests/...
@@ -89,16 +102,22 @@ def _resolve_ollama_manifest(
                 return ref_path, parent / "blobs"
         blobs_dir = root / "blobs"
         if not blobs_dir.is_dir():
-            raise FileNotFoundError(f"Ollama blobs directory not found near {ref_path} or {root}")
+            raise FileNotFoundError(
+                f"Ollama blobs directory not found near {ref_path} or {root}"
+            )
         return ref_path, blobs_dir
 
     repo, _, tag = model_ref.partition(":")
     tag = tag or "latest"
     parts = [p for p in repo.split("/") if p]
     if len(parts) == 1:
-        manifest_path = root / "manifests" / "registry.ollama.ai" / "library" / parts[0] / tag
+        manifest_path = (
+            root / "manifests" / "registry.ollama.ai" / "library" / parts[0] / tag
+        )
     elif len(parts) == 2:
-        manifest_path = root / "manifests" / "registry.ollama.ai" / parts[0] / parts[1] / tag
+        manifest_path = (
+            root / "manifests" / "registry.ollama.ai" / parts[0] / parts[1] / tag
+        )
     else:
         manifest_path = root / "manifests" / Path(*parts) / tag
     blobs_dir = root / "blobs"
@@ -127,7 +146,9 @@ def stage_ollama_inkling2_checkpoint(
     overwrite: bool = False,
 ) -> Path:
     """Create a zero-copy symlinked HF-style checkpoint directory from an Ollama manifest."""
-    manifest_path, blobs_dir = _resolve_ollama_manifest(model_ref, ollama_root=ollama_root)
+    manifest_path, blobs_dir = _resolve_ollama_manifest(
+        model_ref, ollama_root=ollama_root
+    )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     out_dir = Path(staging_dir).expanduser()
@@ -149,7 +170,9 @@ def stage_ollama_inkling2_checkpoint(
         if not blob_path.is_file():
             raise FileNotFoundError(f"Missing Ollama blob {blob_path}")
 
-        if media_type == "application/vnd.ollama.image.json" and (name := layer.get("name")):
+        if media_type == "application/vnd.ollama.image.json" and (
+            name := layer.get("name")
+        ):
             if name == "config.json" and strip_vision:
                 cfg = json.loads(blob_path.read_text(encoding="utf-8"))
                 cfg.setdefault("vision_config", {})["skip_vision"] = True
@@ -186,7 +209,9 @@ def stage_ollama_inkling2_checkpoint(
                 total_size += max(0, int(end) - int(start))
 
     if not weight_map:
-        raise ValueError(f"No target safetensors found in Ollama manifest {manifest_path}")
+        raise ValueError(
+            f"No target safetensors found in Ollama manifest {manifest_path}"
+        )
 
     index_payload = {
         "metadata": {"total_size": total_size},
@@ -243,7 +268,11 @@ def classify_inkling_module(
     - ``loop_gate``: cross-pass loop controllers & message queries
     - ``router``: MoE top-k routing weights & correction bias (never ``gate_proj``!)
     """
-    if path.endswith("sconv.weight_proj") or ".k_sconv.weight_proj" in path or ".v_sconv.weight_proj" in path:
+    if (
+        path.endswith("sconv.weight_proj")
+        or ".k_sconv.weight_proj" in path
+        or ".v_sconv.weight_proj" in path
+    ):
         return "sconv.weight_proj"
 
     if any(
@@ -294,7 +323,9 @@ def build_inkling_mixed_quant_predicate(
 ) -> Callable[[str, nn.Module], Union[bool, dict]]:
     """Build a module-level mixed-precision predicate for Inkling 2 Mini."""
     if bits not in SUPPORTED_BASE_BITS:
-        raise ValueError(f"Unsupported bits={bits}; expected one of {SUPPORTED_BASE_BITS}")
+        raise ValueError(
+            f"Unsupported bits={bits}; expected one of {SUPPORTED_BASE_BITS}"
+        )
     if group_size not in SUPPORTED_GROUP_SIZES:
         raise ValueError(
             f"Unsupported group_size={group_size}; expected one of {SUPPORTED_GROUP_SIZES}"
@@ -316,7 +347,11 @@ def build_inkling_mixed_quant_predicate(
         if not (hasattr(module, "to_quantized") or hasattr(module, "scales")):
             return False
 
-        if expert_quant == "preserve" and ".switch_mlp." in path and hasattr(module, "scales"):
+        if (
+            expert_quant == "preserve"
+            and ".switch_mlp." in path
+            and hasattr(module, "scales")
+        ):
             return {
                 "group_size": int(module.group_size),
                 "bits": int(module.bits),
@@ -343,7 +378,9 @@ def build_inkling_mixed_quant_predicate(
     return predicate
 
 
-def _dequantize_single_module(module: nn.Module, dtype: mx.Dtype = mx.bfloat16) -> nn.Module:
+def _dequantize_single_module(
+    module: nn.Module, dtype: mx.Dtype = mx.bfloat16
+) -> nn.Module:
     """Dequantize a single Linear / SwitchLinear / Embedding module into float."""
     bias = "bias" in module
     if isinstance(module, (QuantizedSwitchLinear, ScaledQuantizedSwitchLinear)):
@@ -418,7 +455,9 @@ def _repack_module(
     ):
         return None
 
-    float_mod = _dequantize_single_module(module, dtype=float_dtype) if is_quantized else module
+    float_mod = (
+        _dequantize_single_module(module, dtype=float_dtype) if is_quantized else module
+    )
     if not hasattr(float_mod, "to_quantized"):
         return float_mod if is_quantized else None
     if is_quantized or not mx.issubdtype(float_mod.weight.dtype, mx.floating):
@@ -448,7 +487,9 @@ def _cast_submodule_floats(
     cast_predicate = getattr(model_cls, "cast_predicate", lambda _: True)
 
     def _cast_leaf(rel_path: str, value):
-        if not isinstance(value, mx.array) or not mx.issubdtype(value.dtype, mx.floating):
+        if not isinstance(value, mx.array) or not mx.issubdtype(
+            value.dtype, mx.floating
+        ):
             return value
         full_path = f"{prefix}.{rel_path}" if prefix else rel_path
         # Never cast weights/scales belonging to a Quantized module.
@@ -498,7 +539,9 @@ def _process_submodule(
             continue
         full_path = f"{prefix}.{rel_name}" if prefix else rel_name
         target_spec = predicate(full_path, mod)
-        replaced = _repack_module(mod, target_spec, base_spec=base_spec, float_dtype=float_dtype)
+        replaced = _repack_module(
+            mod, target_spec, base_spec=base_spec, float_dtype=float_dtype
+        )
         if replaced is not None:
             replacements.append((rel_name, replaced))
 
@@ -513,7 +556,11 @@ def _process_submodule(
             child_prefix = f"{prefix}.{child_name}" if prefix else child_name
             if isinstance(child, nn.Module):
                 _cast_submodule_floats(
-                    child, child_prefix, model_cls, router_dtype=router_dtype, float_dtype=float_dtype
+                    child,
+                    child_prefix,
+                    model_cls,
+                    router_dtype=router_dtype,
+                    float_dtype=float_dtype,
                 )
             elif isinstance(child, list):
                 for idx, item in enumerate(child):
@@ -525,14 +572,20 @@ def _process_submodule(
                             router_dtype=router_dtype,
                             float_dtype=float_dtype,
                         )
-            elif isinstance(child, mx.array) and mx.issubdtype(child.dtype, mx.floating):
+            elif isinstance(child, mx.array) and mx.issubdtype(
+                child.dtype, mx.floating
+            ):
                 if getattr(model_cls, "cast_predicate", lambda _: True)(child_prefix):
                     category = classify_inkling_module(child_prefix)
                     if category != "loop_gate" and category != "router":
                         submodule[child_name] = child.astype(float_dtype)
     else:
         _cast_submodule_floats(
-            submodule, prefix, model_cls, router_dtype=router_dtype, float_dtype=float_dtype
+            submodule,
+            prefix,
+            model_cls,
+            router_dtype=router_dtype,
+            float_dtype=float_dtype,
         )
 
     if skip_set:
@@ -675,9 +728,21 @@ def export_inkling2_mixed(
 
     # Audit final model structure before save_weights(donate_weights=True) clears arrays.
     quant_breakdown: Dict[str, int] = {}
-    protected_counts: Dict[str, int] = {"sconv.weight_proj": 0, "loop_gate": 0, "router": 0}
-    protected_tensors: Dict[str, int] = {"sconv.weight_proj": 0, "loop_gate": 0, "router": 0}
-    protected_bytes: Dict[str, int] = {"sconv.weight_proj": 0, "loop_gate": 0, "router": 0}
+    protected_counts: Dict[str, int] = {
+        "sconv.weight_proj": 0,
+        "loop_gate": 0,
+        "router": 0,
+    }
+    protected_tensors: Dict[str, int] = {
+        "sconv.weight_proj": 0,
+        "loop_gate": 0,
+        "router": 0,
+    }
+    protected_bytes: Dict[str, int] = {
+        "sconv.weight_proj": 0,
+        "loop_gate": 0,
+        "router": 0,
+    }
     quantized_overrides: Dict[str, Union[bool, dict]] = {}
     quantized_modules = 0
 
@@ -685,7 +750,11 @@ def export_inkling2_mixed(
         if not name:
             continue
         cat = classify_inkling_module(name, extra_sensitive=extra_sensitive)
-        if hasattr(mod, "scales") and hasattr(mod, "bits") and hasattr(mod, "group_size"):
+        if (
+            hasattr(mod, "scales")
+            and hasattr(mod, "bits")
+            and hasattr(mod, "group_size")
+        ):
             quantized_modules += 1
             spec = {
                 "group_size": int(mod.group_size),
@@ -698,12 +767,17 @@ def export_inkling2_mixed(
                 quantized_overrides[name] = spec
             if cat in protected_counts:
                 protected_counts[cat] += 1
-        elif isinstance(mod, (nn.Linear, SwitchLinear, nn.Embedding)) or cat in ("router", "loop_gate"):
+        elif isinstance(mod, (nn.Linear, SwitchLinear, nn.Embedding)) or cat in (
+            "router",
+            "loop_gate",
+        ):
             if cat is not None:
                 protected_counts[cat] = protected_counts.get(cat, 0) + 1
             if hasattr(mod, "to_quantized") and not skip_multimodal_module(name):
                 quantized_overrides[name] = False
-                quant_breakdown["bf16_linear"] = quant_breakdown.get("bf16_linear", 0) + 1
+                quant_breakdown["bf16_linear"] = (
+                    quant_breakdown.get("bf16_linear", 0) + 1
+                )
 
     flat_params = tree_flatten(model.parameters())
     for p_name, arr in flat_params:
@@ -773,7 +847,9 @@ def export_inkling2_mixed(
         has_tpl = False
         if tc_path.is_file():
             try:
-                has_tpl = bool(json.loads(tc_path.read_text(encoding="utf-8")).get("chat_template"))
+                has_tpl = bool(
+                    json.loads(tc_path.read_text(encoding="utf-8")).get("chat_template")
+                )
             except (json.JSONDecodeError, OSError):
                 pass
         if not has_tpl:

@@ -26,10 +26,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
@@ -261,9 +260,8 @@ def _audit_model(model) -> Dict[str, Any]:
             else:
                 tag = f"{cls_name}({proj.weight.dtype})"
             expert_formats[tag] = expert_formats.get(tag, 0) + 1
-            if (
-                type(proj) is not QuantizedSwitchLinear
-                or any(k not in inkling_lang._MOE_VISIT_KEYS for k in proj)
+            if type(proj) is not QuantizedSwitchLinear or any(
+                k not in inkling_lang._MOE_VISIT_KEYS for k in proj
             ):
                 is_visit_ready = False
         if is_visit_ready:
@@ -365,7 +363,11 @@ def _grade_quality(task_id: str, text: str) -> Tuple[bool, str]:
             fn = ns["merge_intervals"]
             assert fn([]) == []
             assert fn([[5, 7]]) == [[5, 7]]
-            assert fn([[1, 3], [2, 6], [8, 10], [15, 18]]) == [[1, 6], [8, 10], [15, 18]]
+            assert fn([[1, 3], [2, 6], [8, 10], [15, 18]]) == [
+                [1, 6],
+                [8, 10],
+                [15, 18],
+            ]
             assert fn([[1, 4], [2, 3]]) == [[1, 4]]
             assert fn([[6, 8], [1, 9], [2, 4], [4, 7]]) == [[1, 9]]
             return True, "5/5 assertions passed"
@@ -398,7 +400,9 @@ def _grade_quality(task_id: str, text: str) -> Tuple[bool, str]:
     return False, "unknown task"
 
 
-def _run_greedy_chat(lm, processor, config, user_prompt: str, max_tokens: int) -> Tuple[str, List[int]]:
+def _run_greedy_chat(
+    lm, processor, config, user_prompt: str, max_tokens: int
+) -> Tuple[str, List[int]]:
     formatted = _format_chat_prompt(processor, config, user_prompt)
     prompt_ids = _encode_text(processor, formatted)
     cache = lm.make_cache()
@@ -485,7 +489,11 @@ def run_single_model(
             if active_bytes > 0 and hasattr(mx, "set_wired_limit"):
                 info = mx.device_info() if hasattr(mx, "device_info") else {}
                 rec_ws = int(info.get("max_recommended_working_set_size", 0) or 0)
-                cap = min(active_bytes, int(rec_ws * 0.85)) if rec_ws > 0 else active_bytes
+                cap = (
+                    min(active_bytes, int(rec_ws * 0.85))
+                    if rec_ws > 0
+                    else active_bytes
+                )
                 if cap > 0:
                     try:
                         mx.set_wired_limit(cap)
@@ -675,9 +683,7 @@ def _benchmark_loaded_model(
             )
 
     peak_mem_gib = (
-        mx.get_peak_memory() / (1024**3)
-        if hasattr(mx, "get_peak_memory")
-        else 0.0
+        mx.get_peak_memory() / (1024**3) if hasattr(mx, "get_peak_memory") else 0.0
     )
 
     result = {
@@ -742,11 +748,15 @@ def compute_exact_parity(ref_data: dict, cand_data: dict) -> Dict[str, Any]:
 
         r_logp = rl - (
             rl.max(axis=-1, keepdims=True)
-            + np.log(np.exp(rl - rl.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True))
+            + np.log(
+                np.exp(rl - rl.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True)
+            )
         )
         c_logp = cl - (
             cl.max(axis=-1, keepdims=True)
-            + np.log(np.exp(cl - cl.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True))
+            + np.log(
+                np.exp(cl - cl.max(axis=-1, keepdims=True)).sum(axis=-1, keepdims=True)
+            )
         )
         r_prob = np.exp(r_logp)
         kl_row = (r_prob * (r_logp - c_logp)).sum(axis=-1)
@@ -755,7 +765,9 @@ def compute_exact_parity(ref_data: dict, cand_data: dict) -> Dict[str, Any]:
 
         rows_idx = np.arange(end - start)
         t_idx = target_ids[start:end]
-        target_abs_diffs.append(np.abs(r_logp[rows_idx, t_idx] - c_logp[rows_idx, t_idx]))
+        target_abs_diffs.append(
+            np.abs(r_logp[rows_idx, t_idx] - c_logp[rows_idx, t_idx])
+        )
 
         r_top1 = np.argmax(rl, axis=-1)
         c_top1 = np.argmax(cl, axis=-1)
@@ -927,9 +939,13 @@ def run_suite(args: argparse.Namespace) -> int:
 
 
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="M5 Max Inkling 2 Mini parity & speed suite")
+    p = argparse.ArgumentParser(
+        description="M5 Max Inkling 2 Mini parity & speed suite"
+    )
     mode = p.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--single-model", type=str, help="Run benchmark on a single model path")
+    mode.add_argument(
+        "--single-model", type=str, help="Run benchmark on a single model path"
+    )
     mode.add_argument(
         "--suite",
         nargs="+",

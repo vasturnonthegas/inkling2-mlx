@@ -1,7 +1,6 @@
 """Tests for Inkling 2 Mini kernel-launch fusion and single-launch sconv Metal kernels."""
 
 import copy
-import math
 
 import mlx.core as mx
 import mlx.nn as nn
