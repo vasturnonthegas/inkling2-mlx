@@ -51,7 +51,6 @@ from .request_normalization import (
     _normalize_instruction_messages,
 )
 from .responses_state import (
-    ThinkingStreamState,
     ToolCallStreamState,
     _normalize_response_input,
     _response_chain_items,
@@ -2966,7 +2965,9 @@ def _is_int_token(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _encode_prompt_text(tokenizer, text: str, add_special_tokens: Optional[bool]) -> List[int]:
+def _encode_prompt_text(
+    tokenizer, text: str, add_special_tokens: Optional[bool]
+) -> List[int]:
     if runtime.response_generator is not None:
         return runtime.response_generator.tokenize_prompt(
             text, add_special_tokens=add_special_tokens
@@ -3015,7 +3016,9 @@ def _normalize_completion_prompts(
             prompts.append(ids)
         return prompts
     if all(
-        isinstance(item, list) and len(item) > 0 and all(_is_int_token(tok) for tok in item)
+        isinstance(item, list)
+        and len(item) > 0
+        and all(_is_int_token(tok) for tok in item)
         for item in raw
     ):
         return [[int(tok) for tok in item] for item in raw]
@@ -3110,10 +3113,7 @@ def _build_completion_logprobs(
 
 
 def _choice_gen_args(base_args, sample_idx: int):
-    args_dict = {
-        k: getattr(base_args, k)
-        for k in base_args.__dataclass_fields__
-    }
+    args_dict = {k: getattr(base_args, k) for k in base_args.__dataclass_fields__}
     args_dict["enable_thinking"] = False
     args_dict["thinking_budget"] = None
     if args_dict.get("seed") is not None and sample_idx > 0:
@@ -3242,9 +3242,7 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
         if isinstance(request.stop, str)
         else [s for s in (request.stop or []) if s]
     )
-    want_logprobs = (
-        request.logprobs is not None and request.logprobs is not False
-    )
+    want_logprobs = request.logprobs is not None and request.logprobs is not False
     top_k_lp = (
         (1 if request.logprobs is True else int(request.logprobs))
         if want_logprobs
@@ -3265,7 +3263,9 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
         prompt_id_batches = await asyncio.to_thread(
             _normalize_completion_prompts, request, tokenizer
         )
-        base_gen_args = _build_gen_args(request, processor=processor, tenant_id=tenant_id)
+        base_gen_args = _build_gen_args(
+            request, processor=processor, tenant_id=tenant_id
+        )
         base_gen_args.logprobs = want_logprobs
         base_gen_args.enable_thinking = False
         base_gen_args.thinking_budget = None
@@ -3369,7 +3369,10 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                             continue
 
                         tok = payload
-                        if getattr(tok, "token_count", 1) <= 0 and not tok.finish_reason:
+                        if (
+                            getattr(tok, "token_count", 1) <= 0
+                            and not tok.finish_reason
+                        ):
                             continue
                         state["metrics"].record_chunk(tok)
                         t_count = getattr(tok, "token_count", 1)
@@ -3388,9 +3391,8 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                         fr = tok.finish_reason
                         stop_reason = None
                         is_token_stop = fr == "stop" and t_count > 0
-                        include_tok = (
-                            t_count > 0
-                            and (not is_token_stop or request.include_stop_token_in_output)
+                        include_tok = t_count > 0 and (
+                            not is_token_stop or request.include_stop_token_in_output
                         )
 
                         if t_count > 0:
@@ -3407,9 +3409,7 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                                 else ""
                             )
                             if stop_sequences:
-                                fed = state["stop_state"].feed(
-                                    tok_piece, last=bool(fr)
-                                )
+                                fed = state["stop_state"].feed(tok_piece, last=bool(fr))
                                 if state["stop_state"].matched is not None:
                                     chunk_text += fed or ""
                                     if request.include_stop_str_in_output:
@@ -3455,7 +3455,11 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                                     logprobs=chunk_lp,
                                     finish_reason=fr,
                                     stop_reason=stop_reason,
-                                    token_ids=[tid] if include_tok else ([] if t_count > 0 else None),
+                                    token_ids=(
+                                        [tid]
+                                        if include_tok
+                                        else ([] if t_count > 0 else None)
+                                    ),
                                 )
                             ],
                         )
@@ -3533,7 +3537,12 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                     metrics.record_chunk(tok)
                     if getattr(tok, "token_count", 1) > 0:
                         emitted.append(
-                            (int(tok.token), float(tok.logprobs), tok.top_logprobs, tok.finish_reason)
+                            (
+                                int(tok.token),
+                                float(tok.logprobs),
+                                tok.top_logprobs,
+                                tok.finish_reason,
+                            )
                         )
                     if tok.finish_reason:
                         fr = tok.finish_reason
@@ -3578,7 +3587,9 @@ async def completions_endpoint(request: CompletionRequest, http_request: Request
                 error=str(exc),
             )
             logger.exception("Completion generation failed: %s", exc)
-            raise HTTPException(status_code=500, detail=f"Generation failed: {exc}") from exc
+            raise HTTPException(
+                status_code=500, detail=f"Generation failed: {exc}"
+            ) from exc
 
         total_prompt_tokens = sum(r[0] for r in results)
         total_completion_tokens = sum(r[1] for r in results)

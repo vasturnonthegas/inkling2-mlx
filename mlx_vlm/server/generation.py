@@ -2382,10 +2382,7 @@ class ResponseGenerator:
             if scheduler is None:
                 coalesce_s = 0.0
                 if not running:
-                    if (
-                        self.draft_model is not None
-                        and runtime.config.dspark_enabled
-                    ):
+                    if self.draft_model is not None and runtime.config.dspark_enabled:
                         coalesce_s = get_speculative_batch_coalesce_s()
                     elif max_num_seqs is None or max_num_seqs > 1:
                         coalesce_s = get_batch_coalesce_s()

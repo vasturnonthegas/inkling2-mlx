@@ -366,8 +366,12 @@ def test_fast_decode_bf16_quantized_ragged_batch_matches_stock(monkeypatch):
 
     stock_logits = _run_bf16_batch(False).astype(mx.float32)
     fast_logits = _run_bf16_batch(True).astype(mx.float32)
-    assert stock_logits.shape == fast_logits.shape == (4, steps + 1, lm.config.unpadded_vocab_size)
-    max_diff = float(mx.abs(stock_logits - fast_logits).max())
-    assert mx.allclose(stock_logits, fast_logits, atol=5e-2, rtol=3e-2).item(), (
-        f"bfloat16 B=4 fast-vs-stock max_diff={max_diff}"
+    assert (
+        stock_logits.shape
+        == fast_logits.shape
+        == (4, steps + 1, lm.config.unpadded_vocab_size)
     )
+    max_diff = float(mx.abs(stock_logits - fast_logits).max())
+    assert mx.allclose(
+        stock_logits, fast_logits, atol=5e-2, rtol=3e-2
+    ).item(), f"bfloat16 B=4 fast-vs-stock max_diff={max_diff}"
