@@ -21,6 +21,8 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+from typing import Optional
+
 from ..base import LanguageModelOutput
 from ..cache import (
     ArraysCache,
@@ -28,6 +30,14 @@ from ..cache import (
     CacheList,
     KVCache,
     RotatingKVCache,
+)
+from .kv_cache import (
+    InklingPagedKVCache,
+    InklingQuantizedKVCache,
+    _nax_ok,
+    inkling2_bf16_sdpa_nax,
+    inkling2_bf16_sdpa_splitk,
+    inkling2_quant_sdpa,
 )
 from ..inkling.language import InklingShortConvolution
 from ..inkling.language import LanguageModel as InklingLanguageModel
@@ -1882,42 +1892,144 @@ class Attention(nn.Module):
             )
         )
         roll = 0
-        # A plain growing cache (global layers) stores the zero sink key/value in its
-        # spare row after the new rows, so the attention reads it in place instead of
-        # copying the whole history to append it (prompt, check rows, batches).
-        slot = (
-            FAST_DECODE
-            and FAST_SLOT
-            and not (fast and FAST_SINK)
-            and not fold
-            and type(kv) is KVCache
-        )
-        if slot:
-            zero_k = mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)
-            zero_v = mx.zeros((b, self.n_kv, 1, self.head_dim), v.dtype)
-            k, v = kv.update_and_fetch(
-                mx.concatenate([k, zero_k], axis=2), mx.concatenate([v, zero_v], axis=2)
-            )
-            kv.trim(1)
-        elif kv is not None:
-            k, v = kv.update_and_fetch(k, v)
-            # Relative logits index backward distance, so ring buffers must be
-            # read in chronological order (ordinary RoPE attention does not care).
+        if isinstance(kv, InklingQuantizedKVCache):
+            kv.update(k, v)
             if (
-                fast
-                and FAST_ROLL
-                and type(kv) is RotatingKVCache
-                and kv.keep == 0
-                and k.shape[2] == kv.max_size
-                and 0 < kv._idx < kv.offset
+                getattr(kv, "left_padding", None) is None
+                and not self.training
+                and self.sharding_group is None
             ):
-                # Physical slot p holds chronological row (p - _idx) mod S: roll the
-                # mask (heads x S) instead of copying the keys and values.
-                roll = int(kv._idx)
-            elif isinstance(kv, RotatingKVCache):
-                k, v = kv._temporal_order(k), kv._temporal_order(v)
-            elif isinstance(kv, BatchRotatingKVCache) and kv.rotated:
-                k, v = mx.roll(k, -kv._idx, axis=2), mx.roll(v, -kv._idx, axis=2)
+                sinks = self["sink_proj"](x)
+                out = inkling2_quant_sdpa(
+                    q,
+                    kv,
+                    r,
+                    self["rel_proj"].astype(x.dtype),
+                    sinks,
+                    self.head_dim**-0.5,
+                    self.sliding,
+                    self.rel_extent,
+                    raw_r=raw_r,
+                    rel_scale=self.rel_scale,
+                    rel_threshold=cfg.rel_l2_clip_threshold,
+                )
+                return self._finish(out, x, b, length)
+            k, v = kv.dequantize_kv()
+            slot = False
+        elif isinstance(kv, InklingPagedKVCache):
+            kv.update(k, v)
+            slabs = [
+                (s.kv[:, : self.n_kv], s.kv[:, self.n_kv :]) for s in kv.active_slabs()
+            ]
+            if (
+                getattr(kv, "left_padding", None) is None
+                and not self.training
+                and self.sharding_group is None
+            ):
+                if length >= 8 and _nax_ok():
+                    sinks = self["sink_proj"](x)
+                    out = inkling2_bf16_sdpa_nax(
+                        q,
+                        slabs,
+                        r,
+                        self["rel_proj"].astype(x.dtype),
+                        sinks,
+                        self.head_dim**-0.5,
+                        self.sliding,
+                        self.rel_extent,
+                        kv.offset,
+                    )
+                    if out is not None:
+                        return self._finish(out, x, b, length)
+                elif len(slabs) > 1:
+                    sinks = self["sink_proj"](x)
+                    out = inkling2_bf16_sdpa_splitk(
+                        q,
+                        slabs,
+                        r,
+                        self["rel_proj"].astype(x.dtype),
+                        sinks,
+                        self.head_dim**-0.5,
+                        self.sliding,
+                        self.rel_extent,
+                        kv.offset,
+                        raw_r=raw_r,
+                        rel_scale=self.rel_scale,
+                        rel_threshold=cfg.rel_l2_clip_threshold,
+                    )
+                    if out is not None:
+                        return self._finish(out, x, b, length)
+            k, v = slabs[0] if len(slabs) == 1 else kv.kv_arrays()
+            slot = False
+        else:
+            use_kv_nax = (
+                type(kv) is KVCache
+                and length >= 8
+                and (kv.offset + length) * length >= 2_097_152
+                and getattr(kv, "left_padding", None) is None
+                and not self.training
+                and self.sharding_group is None
+                and _nax_ok()
+            )
+            # A plain growing cache (global layers) stores the zero sink key/value in its
+            # spare row after the new rows, so the attention reads it in place instead of
+            # copying the whole history to append it (prompt, check rows, batches).
+            slot = (
+                FAST_DECODE
+                and FAST_SLOT
+                and not (fast and FAST_SINK)
+                and not fold
+                and not use_kv_nax
+                and type(kv) is KVCache
+            )
+            if use_kv_nax:
+                k, v = kv.update_and_fetch(k, v)
+                sinks = self["sink_proj"](x)
+                out = inkling2_bf16_sdpa_nax(
+                    q,
+                    [(k, v)],
+                    r,
+                    self["rel_proj"].astype(x.dtype),
+                    sinks,
+                    self.head_dim**-0.5,
+                    self.sliding,
+                    self.rel_extent,
+                    kv.offset,
+                )
+                if out is not None:
+                    return self._finish(out, x, b, length)
+            elif slot:
+                k, v = kv.update_with_zero_slot(k, v)
+            elif kv is not None:
+                k, v = kv.update_and_fetch(k, v)
+                # Relative logits index backward distance, so ring buffers must be
+                # read in chronological order (ordinary RoPE attention does not care).
+                if (
+                    fast
+                    and FAST_ROLL
+                    and type(kv) is RotatingKVCache
+                    and kv.keep == 0
+                    and k.shape[2] == kv.max_size
+                    and 0 < kv._idx < kv.offset
+                ):
+                    # Physical slot p holds chronological row (p - _idx) mod S: roll the
+                    # mask (heads x S) instead of copying the keys and values.
+                    roll = int(kv._idx)
+                elif isinstance(kv, RotatingKVCache):
+                    k, v = kv._temporal_order(k), kv._temporal_order(v)
+                elif isinstance(kv, BatchRotatingKVCache) and kv.rotated:
+                    k, v = mx.roll(k, -kv._idx, axis=2), mx.roll(v, -kv._idx, axis=2)
+                if (
+                    length > 1
+                    and type(kv) is RotatingKVCache
+                    and kv.keep == 0
+                    and kv.keys is not None
+                    and kv.keys.shape[2] > kv.max_size
+                ):
+                    # Bound sliding cache buffer to trailing max_size rows after chunk prefill
+                    kv.keys = kv.keys[..., -kv.max_size :, :]
+                    kv.values = kv.values[..., -kv.max_size :, :]
+                    kv._idx = kv.max_size
         size = k.shape[2] - (1 if slot else 0)
         padding = getattr(kv, "left_padding", None)
         kref = k[..., :size, :] if slot else k
@@ -2830,18 +2942,30 @@ class LanguageModel(InklingLanguageModel):
                 logits = mx.tanh(logits / cap) * cap
         return logits[..., : self.config.unpadded_vocab_size]
 
-    def make_cache(self):
-        return [
-            CacheList(
-                (
-                    RotatingKVCache(max_size=self.config.sliding_window_size, keep=0)
-                    if self.model.layers[i].is_sliding
-                    else KVCache()
-                ),
-                ArraysCache(4),
-            )
-            for i in self.model.layer_indices
-        ]
+    def make_cache(
+        self,
+        max_kv_size: Optional[int] = None,
+        *,
+        kv_bits: Optional[int] = None,
+        kv_group_size: Optional[int] = None,
+        zero_copy: bool = False,
+    ):
+        del max_kv_size
+        bits = kv_bits if kv_bits is not None else self.config.kv_bits
+        gs = kv_group_size if kv_group_size is not None else self.config.kv_group_size
+        caches = []
+        for i in self.model.layer_indices:
+            if self.model.layers[i].is_sliding:
+                kv = RotatingKVCache(max_size=self.config.sliding_window_size, keep=0)
+                kv.step = self.config.sliding_window_size
+            elif bits is not None:
+                kv = InklingQuantizedKVCache(group_size=int(gs), bits=int(bits))
+            elif zero_copy:
+                kv = InklingPagedKVCache()
+            else:
+                kv = KVCache()
+            caches.append(CacheList(kv, ArraysCache(4)))
+        return caches
 
     def speculative_verify_hidden(self, inputs, cache):
         out = self(

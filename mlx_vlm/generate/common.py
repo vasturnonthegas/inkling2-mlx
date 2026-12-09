@@ -257,8 +257,43 @@ def maybe_quantize_kv_cache(
             prompt_cache[index] = quantize_entry(layer_cache)
         return
 
+    has_inkling2_layout = any(
+        isinstance(entry, cache.CacheList)
+        and len(entry.caches) == 2
+        and isinstance(entry.caches[0], cache.RotatingKVCache)
+        and isinstance(entry.caches[1], cache.ArraysCache)
+        and len(entry.caches[1].cache) == 4
+        for entry in prompt_cache
+    )
+    if has_inkling2_layout:
+        from ..models.inkling2.kv_cache import (
+            InklingPagedKVCache,
+            InklingQuantizedKVCache,
+        )
+
     for index, layer_cache in enumerate(prompt_cache):
         if (
+            has_inkling2_layout
+            and isinstance(layer_cache, cache.CacheList)
+            and len(layer_cache.caches) == 2
+        ):
+            kv_sub = layer_cache.caches[0]
+            if (
+                type(kv_sub) is cache.KVCache or isinstance(kv_sub, InklingPagedKVCache)
+            ) and kv_sub.offset >= quantized_kv_start:
+                if isinstance(kv_sub, InklingPagedKVCache):
+                    q_kv = kv_sub.to_quantized(
+                        group_size=kv_group_size,
+                        bits=int(kv_bits),
+                    )
+                else:
+                    q_kv = InklingQuantizedKVCache.from_kv_cache(
+                        kv_sub,
+                        group_size=kv_group_size,
+                        bits=int(kv_bits),
+                    )
+                layer_cache.caches = (q_kv, *layer_cache.caches[1:])
+        elif (
             hasattr(layer_cache, "to_quantized")
             and layer_cache.offset >= quantized_kv_start
         ):
