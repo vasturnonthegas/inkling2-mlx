@@ -8361,3 +8361,324 @@ class TestGraniteDocling:
             assert once[name].shape == value.shape, name
             assert np.array_equal(np.array(twice[name]), np.array(once[name])), name
         model.load_weights(list(once.items()), strict=True)
+
+
+class TestInkling2LoopKVQuantAndPrefixCache(unittest.TestCase):
+    @staticmethod
+    def _small_looped_model():
+        from mlx_vlm.models.inkling2.config import LoopConfig, TextConfig
+        from mlx_vlm.models.inkling2.language import LanguageModel
+
+        cfg = TextConfig(
+            hidden_size=256,
+            num_hidden_layers=6,
+            vocab_size=256,
+            unpadded_vocab_size=256,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            swa_num_attention_heads=4,
+            swa_num_key_value_heads=2,
+            swa_head_dim=64,
+            sliding_window_size=16,
+            local_layer_ids=[0, 2, 3, 4],
+            d_rel=8,
+            rel_extent=16,
+            log_scaling_n_floor=20,
+            sconv_kernel_size=4,
+            intermediate_size=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_layers_per_attn_res_block=2,
+            loop_config=LoopConfig(
+                core_start=2, core_end=4, num_passes=3, gate_rank=16, is_varloop=False
+            ),
+        )
+        mx.random.seed(11)
+        model = LanguageModel(cfg)
+        mx.eval(model.parameters())
+        # Initialize tiny weights consistently in bfloat16 for Metal 4 NAX & SDPA tests
+        weights = [
+            (k, v.astype(mx.bfloat16) if v.dtype == mx.float32 else v)
+            for k, v in tree_flatten(model.parameters())
+        ]
+        model.load_weights(weights, strict=False)
+        mx.eval(model.parameters())
+        return model
+
+    def test_zero_copy_kv_and_rotating_single_step_growth(self):
+        from mlx_vlm.models.inkling2 import InklingPagedKVCache
+
+        kv = KVCache()
+        kv.reserve(512, n_kv_heads=2, k_head_dim=64, dtype=mx.bfloat16)
+        assert kv.keys.shape == (1, 2, 512, 64)
+        k1 = mx.random.normal((1, 2, 10, 64)).astype(mx.bfloat16)
+        v1 = mx.random.normal((1, 2, 10, 64)).astype(mx.bfloat16)
+        ko, vo = kv.update_with_zero_slot(k1, v1)
+        mx.eval(ko, vo)
+        assert kv.offset == 10
+        assert ko.shape == (1, 2, 11, 64)
+        assert mx.all(kv.keys[..., kv.offset, :] == 0).item()
+        k2 = mx.random.normal((1, 2, 300, 64)).astype(mx.bfloat16)
+        v2 = mx.random.normal((1, 2, 300, 64)).astype(mx.bfloat16)
+        ko2, vo2 = kv.update_with_zero_slot(k2, v2)
+        mx.eval(ko2, vo2)
+        assert kv.offset == 310
+        # Reserved capacity avoided extra buffer growth while holding 310 + zero sink slot
+        assert kv.keys.shape[2] == 512
+
+        k3 = mx.random.normal((1, 2, 550, 64)).astype(mx.bfloat16)
+        v3 = mx.random.normal((1, 2, 550, 64)).astype(mx.bfloat16)
+        paged = InklingPagedKVCache(initial_slab_tokens=256, max_slab_tokens=256)
+        kp, vp = paged.update_and_fetch(k3, v3)
+        mx.eval(kp, vp)
+        assert paged.offset == 550
+        assert kp.shape == (1, 2, 550, 64)
+        assert len(paged.active_slabs()) == 3  # 256 + 256 + 38
+
+        model = self._small_looped_model()
+        c_def = model.make_cache()
+        assert len(c_def) == 10  # 2 pre + 2*3 core + 2 post = 10 visits
+        assert type(c_def[1].caches[0]) is KVCache
+        assert c_def[0].caches[0].step == model.config.sliding_window_size
+
+        prompt = mx.array([list(range(1, 29))], dtype=mx.int32)
+        _ = model(prompt, cache=c_def, logits_to_keep=1)
+        mx.eval(*[c.state for c in c_def])
+        assert c_def[0].caches[0].keys.shape[2] == model.config.sliding_window_size
+
+    def test_loop_kv_affine8_affine4_nax_and_fallback_parity(self):
+        from mlx_vlm.generate.common import maybe_quantize_kv_cache
+        from mlx_vlm.models.inkling2 import InklingPagedKVCache, InklingQuantizedKVCache
+
+        model = self._small_looped_model()
+        prompt = mx.array([[((i * 17 + 3) % 200) for i in range(28)]], dtype=mx.int32)
+        next_toks = [11, 22, 33, 44, 55, 66]
+
+        def run_seq(cache):
+            logits_list = []
+            out = model(prompt, cache=cache, logits_to_keep=1).logits[:, -1, :]
+            mx.eval(out)
+            logits_list.append(out.astype(mx.float32))
+            for tid in next_toks:
+                out = model(
+                    mx.array([[tid]], dtype=mx.int32), cache=cache, logits_to_keep=1
+                ).logits[:, -1, :]
+                mx.eval(out)
+                logits_list.append(out.astype(mx.float32))
+            return mx.concatenate(logits_list, axis=0)
+
+        ref_logits = run_seq(model.make_cache())
+        paged_cache = model.make_cache(zero_copy=True)
+        assert isinstance(paged_cache[1].caches[0], InklingPagedKVCache)
+        paged_logits = run_seq(paged_cache)
+        paged_diff = float(mx.max(mx.abs(paged_logits - ref_logits)).item())
+        assert paged_diff < 0.05
+
+        for bits, gs, max_tol, kl_tol in [
+            (8, 64, 0.05, 1e-4),
+            (4, 64, 0.25, 2e-3),
+            (4, 32, 0.15, 2e-3),
+        ]:
+            qcache = model.make_cache(kv_bits=bits, kv_group_size=gs)
+            assert isinstance(qcache[1].caches[0], InklingQuantizedKVCache)
+            assert type(qcache[0].caches[0]) is RotatingKVCache
+            qlogits = run_seq(qcache)
+            p_ref = mx.softmax(ref_logits, axis=-1)
+            lp_ref = ref_logits - mx.logsumexp(ref_logits, axis=-1, keepdims=True)
+            lp_q = qlogits - mx.logsumexp(qlogits, axis=-1, keepdims=True)
+            mean_kl = float(mx.mean(mx.sum(p_ref * (lp_ref - lp_q), axis=-1)).item())
+            max_diff = float(mx.max(mx.abs(qlogits - ref_logits)).item())
+            assert mean_kl < kl_tol, f"bits={bits} gs={gs} mean_kl={mean_kl}"
+            assert max_diff < max_tol, f"bits={bits} gs={gs} max_diff={max_diff}"
+
+        # Verify maybe_quantize_kv_cache converts global Inkling2 CacheList slots only
+        conv_cache = model.make_cache()
+        maybe_quantize_kv_cache(
+            conv_cache, quantized_kv_start=0, kv_group_size=64, kv_bits=8
+        )
+        assert isinstance(conv_cache[1].caches[0], InklingQuantizedKVCache)
+        assert type(conv_cache[0].caches[0]) is RotatingKVCache
+
+    def test_multi_session_prefix_cache_cow_isolation(self):
+        from mlx_vlm.models.inkling2 import InklingMultiSessionPrefixCache
+
+        model = self._small_looped_model()
+        prefix = [((i * 13 + 7) % 190) for i in range(24)]  # > sliding_window=16
+        suf_a = [41, 42, 43, 44, 45, 46]
+        suf_b = [91, 92, 93, 94, 95, 96]
+
+        for kwargs in [{"zero_copy": True}, {"kv_bits": 8, "kv_group_size": 64}]:
+            pcache = InklingMultiSessionPrefixCache(max_entries=8)
+            logits_p, shared_c, matched = pcache.prefill_with_cache(
+                model,
+                prefix,
+                chunk_size=12,
+                make_cache_kwargs=kwargs,
+            )
+            assert matched == 0
+            assert logits_p.shape == (1, 1, 256)
+
+            sess_a = model.make_cache(**kwargs)
+            sess_b = model.make_cache(**kwargs)
+            logits_a, sess_a, hit_a = pcache.prefill_with_cache(
+                model, prefix + suf_a, cache=sess_a, chunk_size=12
+            )
+            logits_b, sess_b, hit_b = pcache.prefill_with_cache(
+                model, prefix + suf_b, cache=sess_b, chunk_size=12
+            )
+            assert hit_a == len(prefix)
+            assert hit_b == len(prefix)
+
+            # Sealed prefix slabs on global layer 1 share identical underlying array buffers
+            slab_a = sess_a[1].caches[0].active_slabs()[0]
+            slab_b = sess_b[1].caches[0].active_slabs()[0]
+            arr_a = getattr(slab_a, "packed", getattr(slab_a, "kv", None))
+            arr_b = getattr(slab_b, "packed", getattr(slab_b, "kv", None))
+            assert id(arr_a) == id(arr_b)
+
+            # Verify exact match with uncached chunked forward and close BF16 parity vs single-shot
+            chunk_oracle_a = model.make_cache(**kwargs)
+            model(
+                mx.array([prefix[:12]], dtype=mx.int32),
+                cache=chunk_oracle_a,
+                logits_to_keep=1,
+            )
+            model(
+                mx.array([prefix[12:24]], dtype=mx.int32),
+                cache=chunk_oracle_a,
+                logits_to_keep=1,
+            )
+            out_chunk_a = model(
+                mx.array([suf_a], dtype=mx.int32),
+                cache=chunk_oracle_a,
+                logits_to_keep=1,
+            ).logits[:, -1:, :]
+            oracle_a = model.make_cache(**kwargs)
+            out_oa = model(
+                mx.array([prefix + suf_a], dtype=mx.int32),
+                cache=oracle_a,
+                logits_to_keep=1,
+            ).logits[:, -1:, :]
+            oracle_b = model.make_cache(**kwargs)
+            out_ob = model(
+                mx.array([prefix + suf_b], dtype=mx.int32),
+                cache=oracle_b,
+                logits_to_keep=1,
+            ).logits[:, -1:, :]
+            mx.eval(logits_a, logits_b, out_chunk_a, out_oa, out_ob)
+            assert (
+                float(
+                    mx.max(
+                        mx.abs(
+                            logits_a.astype(mx.float32) - out_chunk_a.astype(mx.float32)
+                        )
+                    ).item()
+                )
+                == 0.0
+            )
+            assert (
+                float(
+                    mx.max(
+                        mx.abs(logits_a.astype(mx.float32) - out_oa.astype(mx.float32))
+                    ).item()
+                )
+                < 0.05
+            )
+            assert (
+                float(
+                    mx.max(
+                        mx.abs(logits_b.astype(mx.float32) - out_ob.astype(mx.float32))
+                    ).item()
+                )
+                < 0.05
+            )
+
+    def test_tb160_sentence_boundary_rollback_exact_parity(self):
+        from mlx_vlm.models.inkling2 import InklingTB160Controller
+        from mlx_vlm.models.inkling2.prefix_cache import is_sentence_boundary_piece
+
+        assert is_sentence_boundary_piece(".", "pi is 3.") is False
+        assert is_sentence_boundary_piece(".", "done.") is True
+
+        model = self._small_looped_model()
+
+        class _MockTok:
+            _map = {
+                200: "<|content_thinking|>",
+                201: "<|end_message|>",
+                202: "<|message_model|>",
+                203: "<|content_text|>",
+                13: ".",
+            }
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "".join(
+                    self._map.get(int(x), f"word{chr(97 + (int(x) % 26))}") for x in ids
+                )
+
+        tok = _MockTok()
+        prompt_ids = [1, 2, 3, 4, 5]
+        # Thinking tokens: [200] + [10, 11, 13('.')] (kept sentence, wraps W=16!) + [20, 21, 22] (mid-sentence exceeded!)
+        think_stream = [200, 10, 11, 12, 14, 15, 16, 17, 18, 19, 13, 20, 21]
+        ctrl = InklingTB160Controller(
+            tok,
+            thinking_budget=12,
+            start_token_id=200,
+            end_token_id=201,
+            transition_ids=(201, 202, 203),
+        )
+
+        cache = model.make_cache(kv_bits=8, kv_group_size=64)
+        _ = model(mx.array([prompt_ids], dtype=mx.int32), cache=cache, logits_to_keep=1)
+        mx.eval(*[c.state for c in cache])
+
+        rolled_logits = None
+        for t in think_stream:
+            _ = model(mx.array([[t]], dtype=mx.int32), cache=cache, logits_to_keep=1)
+            mx.eval(*[c.state for c in cache])
+            status = ctrl.step(t, cache)
+            if status == "budget_exceeded":
+                rolled, discarded, trans, rolled_logits = ctrl.rollback_and_transition(
+                    model, cache
+                )
+                assert rolled is True
+                assert discarded == 2  # tokens 20, 21 discarded cleanly
+                assert trans == (201, 202, 203)
+                break
+
+        # Clean oracle forwarding prompt + kept_thinking + transition token-by-token
+        kept_plus_trans = (
+            prompt_ids + [200] + ctrl.committed_thinking_ids + [201, 202, 203]
+        )
+        oracle_cache = model.make_cache(kv_bits=8, kv_group_size=64)
+        _ = model(
+            mx.array([prompt_ids], dtype=mx.int32), cache=oracle_cache, logits_to_keep=1
+        )
+        mx.eval(*[c.state for c in oracle_cache])
+        for t in [200] + ctrl.committed_thinking_ids:
+            _ = model(
+                mx.array([[t]], dtype=mx.int32), cache=oracle_cache, logits_to_keep=1
+            )
+            mx.eval(*[c.state for c in oracle_cache])
+        o_out = model(
+            mx.array([[201, 202, 203]], dtype=mx.int32),
+            cache=oracle_cache,
+            logits_to_keep=1,
+        ).logits[:, -1:, :]
+        mx.eval(o_out, *[c.state for c in oracle_cache], *[c.state for c in cache])
+
+        logit_diff = float(
+            mx.max(
+                mx.abs(rolled_logits.astype(mx.float32) - o_out.astype(mx.float32))
+            ).item()
+        )
+        assert logit_diff < 1e-4, f"tb160 rollback logit diff: {logit_diff}"
+        for idx, (c_got, c_ref) in enumerate(zip(cache, oracle_cache)):
+            kv_g, sconv_g = c_got.caches
+            kv_r, sconv_r = c_ref.caches
+            assert kv_g.offset == kv_r.offset == len(kept_plus_trans)
+            for s_slot, (sg, sr) in enumerate(zip(sconv_g.cache, sconv_r.cache)):
+                if sg is not None or sr is not None:
+                    sd = float(mx.max(mx.abs(sg - sr)).item())
+                    assert sd == 0.0, f"layer {idx} sconv {s_slot} diff={sd}"
