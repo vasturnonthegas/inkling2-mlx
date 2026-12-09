@@ -7,6 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.nn.layers.distributed import sum_gradients
 
+from ..quantization.nvfp4 import ScaledQuantizedSwitchLinear
 from .switch_layers import QuantizedSwitchLinear
 
 AFFINE_BITS = frozenset((2, 3, 4, 5, 6, 8))
@@ -355,6 +356,14 @@ if (matrix_row < HC) {
 
 def supports_quantization(module) -> bool:
     """Return whether ``module`` uses one of MLX's native weight formats."""
+    if isinstance(module, ScaledQuantizedSwitchLinear):
+        if not (
+            mx.default_device() == mx.gpu
+            and "pre_quant_scale" not in module
+            and module.global_scale.size in (1, module.num_experts)
+        ):
+            return False
+        return (module.bits, module.group_size) == FIXED_FORMATS.get(module.mode)
     if not isinstance(module, (*_QUANTIZED_LINEARS, QuantizedSwitchLinear)):
         return False
     if module.mode == "affine":
@@ -437,7 +446,7 @@ def exact_quantized_switch_linear(
     """Project one hidden vector through every selected expert exactly."""
     if (
         not supports_quantization(linear)
-        or not isinstance(linear, QuantizedSwitchLinear)
+        or not isinstance(linear, (QuantizedSwitchLinear, ScaledQuantizedSwitchLinear))
         or x.ndim != 3
         or indices.ndim != 3
         or indices.shape[:2] != x.shape[:2]
@@ -456,7 +465,7 @@ def exact_quantized_selected_linear(
     """Project per-expert hidden vectors without flattening verifier time."""
     if (
         not supports_quantization(linear)
-        or not isinstance(linear, QuantizedSwitchLinear)
+        or not isinstance(linear, (QuantizedSwitchLinear, ScaledQuantizedSwitchLinear))
         or x.ndim != 4
         or indices.ndim != 3
         or indices.shape != x.shape[:3]

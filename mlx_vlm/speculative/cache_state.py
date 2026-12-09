@@ -4,7 +4,12 @@ from typing import Any, Iterable, Optional
 
 import mlx.core as mx
 
-from ..models.cache import BatchRotatingKVCache, CacheList, RotatingKVCache
+from ..models.cache import (
+    BatchRotatingKVCache,
+    BufferedRotatingKVCache,
+    CacheList,
+    RotatingKVCache,
+)
 
 
 class _RotatingCacheTransaction:
@@ -170,7 +175,15 @@ def start_speculative_cache(
     transaction = SpeculativeCacheTransaction(entries, positions, leaves, length)
     try:
         for cache in leaves:
-            start = getattr(cache, "start_speculation", None)
+            start = (
+                getattr(cache, "start_speculation", None)
+                if not isinstance(cache, BufferedRotatingKVCache)
+                and (
+                    not isinstance(cache, RotatingKVCache)
+                    or getattr(cache, "keep", 0) == 0
+                )
+                else None
+            )
             if callable(start) and (
                 cache_types is None or isinstance(cache, cache_types)
             ):

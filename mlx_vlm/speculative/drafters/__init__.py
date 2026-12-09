@@ -1,5 +1,6 @@
 import json
 import logging
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from .dflash2 import DFlash2DraftModel
@@ -223,7 +224,40 @@ def load_drafter(
         )
     from ...utils import get_model_path, load_model
 
-    path = get_model_path(path_or_repo)
+    path_kwargs = {
+        k: kwargs[k]
+        for k in ("revision", "force_download", "local_files_only")
+        if k in kwargs
+    }
+    local_candidate = Path(path_or_repo)
+    if local_candidate.exists() or "allow_patterns" in kwargs:
+        if "allow_patterns" in kwargs:
+            path_kwargs["allow_patterns"] = kwargs["allow_patterns"]
+        path = get_model_path(path_or_repo, **path_kwargs)
+    else:
+        path = get_model_path(
+            path_or_repo,
+            allow_patterns=[
+                "*.json",
+                "mtp.safetensors",
+                "tokenizer*",
+                "*.tiktoken",
+                "*.txt",
+                "*.jinja",
+                "*.model",
+            ],
+            **path_kwargs,
+        )
+        config = _read_drafter_config(path)
+        splitter = get_mtp_splitter(source_config=config)
+        selected = (
+            list(splitter.iter_selected(path, splitter.read_text_config(config)))
+            if splitter is not None
+            else []
+        )
+        has_tensors = bool(selected) and all(file.exists() for file, _ in selected)
+        if not has_tensors:
+            path = get_model_path(path_or_repo, **path_kwargs)
     config = _read_drafter_config(path)
     splitter = get_mtp_splitter(source_config=config)
     if splitter is not None:

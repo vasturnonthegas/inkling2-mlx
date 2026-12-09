@@ -88,22 +88,31 @@ class ScaledQuantizedSwitchLinear(ScaledQuantizedLinear):
     def num_experts(self):
         return self.weight.shape[0]
 
-    def __call__(self, x, indices, sorted_indices=False):
-        scale = self.global_scale
+    def _gpu_global_scale(self):
         if (
-            mx.default_device() == mx.gpu
-            and scale.size in (1, self.num_experts)
-            and "pre_quant_scale" not in self
+            mx.default_device() != mx.gpu
+            or "pre_quant_scale" in self
+            or self.global_scale.size not in (1, self.num_experts)
         ):
-            # The GPU kernel accepts one tensor absmax per expert. Keep its
-            # scaling inside the projection before rounding to the input dtype.
-            scale = scale.astype(mx.float32)
-            factor = (
-                2688.0 / scale
-                if self._scale_name == "weight_global_scale"
-                else 2688.0 * scale
-            )
-            factor = mx.broadcast_to(factor.reshape(-1), (self.num_experts,))
+            return None
+        scale = self.global_scale
+        n_experts = self.num_experts
+        cached = vars(self).get("_gpu_factor_cache")
+        if cached is not None and cached[0] is scale and cached[1] == n_experts:
+            return cached[2]
+        # The GPU kernel accepts one tensor absmax per expert. Keep its
+        # scaling inside the projection before rounding to the input dtype.
+        s32 = scale.astype(mx.float32)
+        factor = (
+            2688.0 / s32 if self._scale_name == "weight_global_scale" else 2688.0 * s32
+        )
+        factor = mx.broadcast_to(factor.reshape(-1), (n_experts,))
+        object.__setattr__(self, "_gpu_factor_cache", (scale, n_experts, factor))
+        return factor
+
+    def __call__(self, x, indices, sorted_indices=False):
+        factor = self._gpu_global_scale()
+        if factor is not None:
             output = mx.gather_qmm(
                 x,
                 self.weight,
@@ -119,6 +128,7 @@ class ScaledQuantizedSwitchLinear(ScaledQuantizedLinear):
             if "bias" in self:
                 output = output + self.bias[indices][..., None, :]
             return output
+        scale = self.global_scale
         dtype = x.dtype
         x = x.astype(mx.float32)
         if "pre_quant_scale" in self:

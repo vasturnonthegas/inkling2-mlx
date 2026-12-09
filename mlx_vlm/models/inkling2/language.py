@@ -21,6 +21,7 @@ from functools import partial
 import mlx.core as mx
 import mlx.nn as nn
 
+from ...quantization.nvfp4 import ScaledQuantizedSwitchLinear
 from ..base import LanguageModelOutput
 from ..cache import (
     ArraysCache,
@@ -36,9 +37,10 @@ from ..inkling.language import (
     _next_conv_state,
     banded_additive_mask,
 )
+from ..masked_quantized import supports_masked_qmv
 from ..switch_layers import QuantizedSwitchLinear, SwitchGLU
 from .config import TextConfig, validate_sharding
-from .kernels import short_convolution_residual
+from .kernels import short_convolution_residual, short_convolution_residual_ctx
 
 # One-token decode without per-step copies of the key/value history (inkling2-mlx).
 # Off: the attention below runs exactly as upstream. On: a one-row step of a single
@@ -735,6 +737,11 @@ def _softcap(logits, cap):
     return mx.tanh(logits / cap) * cap
 
 
+@mx.compile
+def _softcap_argmax(logits, cap):
+    return mx.argmax(mx.tanh(logits / cap) * cap, axis=-1)
+
+
 def _fast_glue(x):
     return FAST_DECODE and FAST_GLUE and x.shape[1] <= 8
 
@@ -1042,12 +1049,12 @@ def _update_conv_cache(cache, index, state, inputs, mask):
         cache.record_speculative_states(
             index, states[:, :-1] if inputs.shape[1] > 1 else None, final
         )
+    elif speculating and state.shape[1] > 0:
+        ctx = mx.concatenate([state, inputs], axis=1)
+        cache.record_speculative_window(index, ctx, state.shape[1])
+        final = ctx[:, -state.shape[1] :]
     else:
         final = _next_conv_state(state, inputs, mask)
-        if speculating:
-            cache.record_speculative_window(
-                index, mx.concatenate([state, inputs], axis=1), state.shape[1]
-            )
     cache[index] = final
 
 
@@ -1156,52 +1163,68 @@ def _dyn_conv_fast(mod, x, dyn, cache):
 
 _SCONV_PAIR_SRC = r"""
     uint i = thread_position_in_grid.x;
+    int L = kx_shape[1];
     int C = kx_shape[2];
-    if ((int)i >= 2 * C) return;
-    bool second = (int)i >= C;
-    int c = second ? (int)i - C : (int)i;
-    float s0, s1, s2, x0;
+    if ((int)i >= 2 * L * C) return;
+    bool second = (int)i >= L * C;
+    int rem = second ? (int)i - L * C : (int)i;
+    int t = rem / C;
+    int c = rem % C;
+    float xt, v0, v1, v2;
     float w0, w1, w2, w3;
     if (second) {
-        s0 = float(vs[0 * vs_strides[1] + c * vs_strides[2]]);
-        s1 = float(vs[1 * vs_strides[1] + c * vs_strides[2]]);
-        s2 = float(vs[2 * vs_strides[1] + c * vs_strides[2]]);
-        x0 = float(vx[c * vx_strides[2]]);
-        w0 = vw[c * vw_strides[0] + 0 * vw_strides[1]];
-        w1 = vw[c * vw_strides[0] + 1 * vw_strides[1]];
-        w2 = vw[c * vw_strides[0] + 2 * vw_strides[1]];
-        w3 = vw[c * vw_strides[0] + 3 * vw_strides[1]];
+        xt = float(vx[(size_t)t * vx_strides[1] + (size_t)c * vx_strides[2]]);
+        vctx[(size_t)(3 + t) * C + c] = xt;
+        if (t == 0) {
+            vctx[0 * C + c] = float(vs[0 * vs_strides[1] + (size_t)c * vs_strides[2]]);
+            vctx[1 * C + c] = float(vs[1 * vs_strides[1] + (size_t)c * vs_strides[2]]);
+            vctx[2 * C + c] = float(vs[2 * vs_strides[1] + (size_t)c * vs_strides[2]]);
+        }
+        v0 = t < 3 ? float(vs[(size_t)t * vs_strides[1] + (size_t)c * vs_strides[2]])
+                   : float(vx[(size_t)(t - 3) * vx_strides[1] + (size_t)c * vx_strides[2]]);
+        v1 = (t + 1) < 3 ? float(vs[(size_t)(t + 1) * vs_strides[1] + (size_t)c * vs_strides[2]])
+                         : float(vx[(size_t)(t - 2) * vx_strides[1] + (size_t)c * vx_strides[2]]);
+        v2 = (t + 2) < 3 ? float(vs[(size_t)(t + 2) * vs_strides[1] + (size_t)c * vs_strides[2]])
+                         : float(vx[(size_t)(t - 1) * vx_strides[1] + (size_t)c * vx_strides[2]]);
+        w0 = float(vw[(size_t)c * vw_strides[0] + 0 * vw_strides[1]]);
+        w1 = float(vw[(size_t)c * vw_strides[0] + 1 * vw_strides[1]]);
+        w2 = float(vw[(size_t)c * vw_strides[0] + 2 * vw_strides[1]]);
+        w3 = float(vw[(size_t)c * vw_strides[0] + 3 * vw_strides[1]]);
     } else {
-        s0 = float(ks[0 * ks_strides[1] + c * ks_strides[2]]);
-        s1 = float(ks[1 * ks_strides[1] + c * ks_strides[2]]);
-        s2 = float(ks[2 * ks_strides[1] + c * ks_strides[2]]);
-        x0 = float(kx[c * kx_strides[2]]);
-        w0 = kw[c * kw_strides[0] + 0 * kw_strides[1]];
-        w1 = kw[c * kw_strides[0] + 1 * kw_strides[1]];
-        w2 = kw[c * kw_strides[0] + 2 * kw_strides[1]];
-        w3 = kw[c * kw_strides[0] + 3 * kw_strides[1]];
+        xt = float(kx[(size_t)t * kx_strides[1] + (size_t)c * kx_strides[2]]);
+        kctx[(size_t)(3 + t) * C + c] = xt;
+        if (t == 0) {
+            kctx[0 * C + c] = float(ks[0 * ks_strides[1] + (size_t)c * ks_strides[2]]);
+            kctx[1 * C + c] = float(ks[1 * ks_strides[1] + (size_t)c * ks_strides[2]]);
+            kctx[2 * C + c] = float(ks[2 * ks_strides[1] + (size_t)c * ks_strides[2]]);
+        }
+        v0 = t < 3 ? float(ks[(size_t)t * ks_strides[1] + (size_t)c * ks_strides[2]])
+                   : float(kx[(size_t)(t - 3) * kx_strides[1] + (size_t)c * kx_strides[2]]);
+        v1 = (t + 1) < 3 ? float(ks[(size_t)(t + 1) * ks_strides[1] + (size_t)c * ks_strides[2]])
+                         : float(kx[(size_t)(t - 2) * kx_strides[1] + (size_t)c * kx_strides[2]]);
+        v2 = (t + 2) < 3 ? float(ks[(size_t)(t + 2) * ks_strides[1] + (size_t)c * ks_strides[2]])
+                         : float(kx[(size_t)(t - 1) * kx_strides[1] + (size_t)c * kx_strides[2]]);
+        w0 = float(kw[(size_t)c * kw_strides[0] + 0 * kw_strides[1]]);
+        w1 = float(kw[(size_t)c * kw_strides[0] + 1 * kw_strides[1]]);
+        w2 = float(kw[(size_t)c * kw_strides[0] + 2 * kw_strides[1]]);
+        w3 = float(kw[(size_t)c * kw_strides[0] + 3 * kw_strides[1]]);
     }
-    float value = 0;
-    value = value + s0 * w0;
-    value = value + s1 * w1;
-    value = value + s2 * w2;
-    value = value + x0 * w3;
-    T y = T((value + x0) / divisor);
+    float value = 0.0f;
+    value = value + v0 * w0;
+    value = value + v1 * w1;
+    value = value + v2 * w2;
+    value = value + xt * w3;
+    T y = T((value + xt) / divisor);
     device T* yo = second ? vo : ko;
-    device float* no = second ? vn : kn;
-    yo[c] = y;
-    no[c] = s1;
-    no[C + c] = s2;
-    no[2 * C + c] = x0;
+    yo[(size_t)t * C + c] = y;
 """
 _SCONV_PAIR_KERNEL = []
 _SCONV_PAIR_DIVISOR = {}
 
 
 def _sconv_pair(attn, k, v, conv, mask):
-    """k_sconv and v_sconv of a plain one-row sliding step in one launch, with
-    the next fp32 conv states written by the kernel; None when not applicable.
-    Same per-element arithmetic as short_convolution and _next_conv_state."""
+    """k_sconv and v_sconv of a short sliding step in one launch, writing the
+    fp32 window context and next conv states; None when not applicable."""
     ksc, vsc = attn["k_sconv"], attn["v_sconv"]
     if not (
         FAST_DECODE
@@ -1209,14 +1232,13 @@ def _sconv_pair(attn, k, v, conv, mask):
         and not attn.training
         and conv is not None
         and mask is None
-        and not getattr(conv, "is_speculating", False)
         and type(ksc) is ShortConvolution
         and type(vsc) is ShortConvolution
         and ksc.kernel_size == 4
         and vsc.kernel_size == 4
         and k.ndim == 3
         and k.shape[0] == 1
-        and k.shape[1] == 1
+        and 1 <= k.shape[1] <= 8
         and v.shape == k.shape
         and k.dtype == mx.bfloat16
         and v.dtype == k.dtype
@@ -1224,7 +1246,7 @@ def _sconv_pair(attn, k, v, conv, mask):
         and _gpu_ok()
     ):
         return None
-    width = k.shape[-1]
+    length, width = k.shape[1], k.shape[2]
     ks, vs = conv[ksc.conv_idx], conv[vsc.conv_idx]
     kw, vw = ksc["conv"]["weight"], vsc["conv"]["weight"]
     if (
@@ -1247,7 +1269,7 @@ def _sconv_pair(attn, k, v, conv, mask):
             mx.fast.metal_kernel(
                 name="inkling2_sconv_pair",
                 input_names=["kx", "vx", "ks", "vs", "kw", "vw", "divisor"],
-                output_names=["ko", "vo", "kn", "vn"],
+                output_names=["ko", "vo", "kctx", "vctx"],
                 source=_SCONV_PAIR_SRC,
                 ensure_row_contiguous=False,
                 compile_options={"math_mode": "safe"},
@@ -1257,16 +1279,24 @@ def _sconv_pair(attn, k, v, conv, mask):
     if divisor is None:
         divisor = mx.array(math.sqrt(4 + 1), mx.float32)
         _SCONV_PAIR_DIVISOR[4] = divisor
-    ko, vo, kn, vn = _SCONV_PAIR_KERNEL[0](
+    ko, vo, kctx, vctx = _SCONV_PAIR_KERNEL[0](
         inputs=[k, v, ks, vs, kw, vw, divisor],
         template=[("T", k.dtype)],
-        grid=(2 * width, 1, 1),
+        grid=(2 * length * width, 1, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[k.shape, v.shape, (1, 3, width), (1, 3, width)],
+        output_shapes=[
+            k.shape,
+            v.shape,
+            (1, 3 + length, width),
+            (1, 3 + length, width),
+        ],
         output_dtypes=[k.dtype, v.dtype, mx.float32, mx.float32],
     )
-    conv[ksc.conv_idx] = kn
-    conv[vsc.conv_idx] = vn
+    if getattr(conv, "is_speculating", False):
+        conv.record_speculative_window(ksc.conv_idx, kctx, 3)
+        conv.record_speculative_window(vsc.conv_idx, vctx, 3)
+    conv[ksc.conv_idx] = kctx[:, length:]
+    conv[vsc.conv_idx] = vctx[:, length:]
     return ko, vo
 
 
@@ -1447,6 +1477,7 @@ def _topk_route(scores, bias, scale, top_k):
 
 _MOE_VISIT = {}
 _MOE_VISIT_KEYS = ("weight", "scales", "biases")
+_MOE_SCALED_VISIT_KEYS = (*_MOE_VISIT_KEYS, "weight_scale_2", "weight_global_scale")
 
 
 def _moe_visit_fn(key):
@@ -1468,14 +1499,33 @@ def _moe_visit_fn(key):
     def run(hidden, norm_w, gate_w, bias, scale, *arrays):
         pos = 0
         projs = []
-        for group_size, bits, mode, has_b in quants:
+        for group_size, bits, mode, has_b, has_gs in quants:
             w, s = arrays[pos], arrays[pos + 1]
-            b = arrays[pos + 2] if has_b else None
-            pos += 3 if has_b else 2
-            projs.append((w, s, b, group_size, bits, mode))
+            pos += 2
+            b = arrays[pos] if has_b else None
+            if has_b:
+                pos += 1
+            gs = arrays[pos] if has_gs else None
+            if has_gs:
+                pos += 1
+            projs.append((w, s, b, gs, group_size, bits, mode))
 
         def project(value, idx, p):
-            w, s, b, group_size, bits, mode = p
+            w, s, b, gs, group_size, bits, mode = p
+            if gs is not None:
+                return mx.gather_qmm(
+                    value,
+                    w,
+                    s,
+                    b,
+                    rhs_indices=idx,
+                    transpose=True,
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                    global_scale=gs,
+                    sorted_indices=False,
+                )
             return mx.gather_qmm(
                 value,
                 w,
@@ -1551,6 +1601,27 @@ class ShortConvolution(InklingShortConvolution):
         state = cache[self.conv_idx] if cache is not None else None
         if state is None:
             state = mx.zeros((x.shape[0], self.kernel_size - 1, x.shape[-1]))
+        if (
+            cache is not None
+            and mask is None
+            and x.shape[0] == 1
+            and state.shape == (1, self.kernel_size - 1, x.shape[-1])
+            and state.dtype == mx.float32
+        ):
+            out, ctx = short_convolution_residual_ctx(
+                state,
+                self["conv"]["weight"],
+                x,
+                self.kernel_size,
+                residual,
+                mode,
+            )
+            if getattr(cache, "is_speculating", False):
+                cache.record_speculative_window(
+                    self.conv_idx, ctx, self.kernel_size - 1
+                )
+            cache[self.conv_idx] = ctx[:, x.shape[1] :]
+            return out
         _update_conv_cache(cache, self.conv_idx, state, x, mask)
         return short_convolution_residual(
             state, self["conv"]["weight"], x, mask, self.kernel_size, residual, mode
@@ -1907,6 +1978,7 @@ class Attention(nn.Module):
                 fast
                 and FAST_ROLL
                 and type(kv) is RotatingKVCache
+                and not getattr(kv, "_slack_mode", False)
                 and kv.keep == 0
                 and k.shape[2] == kv.max_size
                 and 0 < kv._idx < kv.offset
@@ -2090,13 +2162,14 @@ class SparseMoE(nn.Module):
             and _gpu_ok()
         ):
             return None
+        split = bool(split)
         plans = vars(self).get("_visit_plans")
         if plans is None:
             plans = {}
             object.__setattr__(self, "_visit_plans", plans)
         pkey = (
             dtype,
-            bool(split),
+            split,
             hidden.dtype,
             bool(FAST_GATE),
             bool(FAST_NORM_F32),
@@ -2132,9 +2205,21 @@ class SparseMoE(nn.Module):
         arrays = []
         for pname in ("gate_proj", "up_proj", "down_proj"):
             proj = sm.get(pname)
-            if type(proj) is not QuantizedSwitchLinear or any(
-                name not in _MOE_VISIT_KEYS for name in proj
-            ):
+            if type(proj) is QuantizedSwitchLinear:
+                if any(name not in _MOE_VISIT_KEYS for name in proj):
+                    return None
+                gs = None
+            elif type(proj) is ScaledQuantizedSwitchLinear:
+                if any(name not in _MOE_SCALED_VISIT_KEYS for name in proj):
+                    return None
+                gs = proj._gpu_global_scale()
+                if gs is None:
+                    return None
+                checks += [
+                    (proj, proj._scale_name, proj[proj._scale_name]),
+                    (proj, "pre_quant_scale", None),
+                ]
+            else:
                 return None
             w, s, b = proj["weight"], proj["scales"], proj.get("biases")
             checks += [
@@ -2144,8 +2229,14 @@ class SparseMoE(nn.Module):
                 (proj, "biases", b),
                 (proj, "bias", None),
             ]
-            quants.append((proj.group_size, proj.bits, proj.mode, b is not None))
-            arrays += [w, s] if b is None else [w, s, b]
+            quants.append(
+                (proj.group_size, proj.bits, proj.mode, b is not None, gs is not None)
+            )
+            arrays += [w, s]
+            if b is not None:
+                arrays.append(b)
+            if gs is not None:
+                arrays.append(gs)
         bias = self["e_score_correction_bias"]
         rows = self["gate_weight"].shape[0]
         topk = bool(
@@ -2224,6 +2315,8 @@ class SparseMoE(nn.Module):
                 and x.shape[0] <= 4
                 and 1 < x.shape[1] <= 8
                 and getattr(self.switch_mlp.down_proj, "mode", None) == "nvfp4"
+                and supports_masked_qmv(self.switch_mlp.up_proj)
+                and supports_masked_qmv(self.switch_mlp.gate_proj)
             ):
                 out = self.switch_mlp.masked(x, indices.astype(mx.int32))
             else:
@@ -2599,7 +2692,7 @@ class TextModel(nn.Module):
             if visit in requested:
                 captures[visit] = x
             x = layers[index](x, blocks, cache[visit] if cache else None, messages)
-            if speculative_verify and (visit + 1) % 4 == 0:
+            if speculative_verify and (visit + 1) % 8 == 0 and visit + 1 < total_visits:
                 mx.async_eval(x)
             elif (
                 chunked
@@ -2608,7 +2701,8 @@ class TextModel(nn.Module):
             ):
                 mx.async_eval(x)
         h = self.final_input(blocks, x)[..., 0, :]
-        normalized = _rms(self.norm, h).astype(x.dtype)
+        need_norm = not skip_final_norm or len(self.layer_indices) in requested
+        normalized = _rms(self.norm, h).astype(x.dtype) if need_norm else h
         if len(self.layer_indices) in requested:
             captures[len(self.layer_indices)] = normalized
         result = h if skip_final_norm else normalized
@@ -2661,12 +2755,30 @@ class LanguageModel(InklingLanguageModel):
             pre_norm, captured = (
                 result if capture_layer_ids is not None else (result, None)
             )
+            normed = None
+            final_id = len(self.model.layer_indices)
+            if capture_layer_ids is not None and final_id in capture_layer_ids:
+                candidate = captured[capture_layer_ids.index(final_id)]
+                if candidate.dtype == self.model.embed_norm.weight.dtype:
+                    normed = candidate
+            if skip_logits:
+                out = LanguageModelOutput(
+                    logits=None,
+                    hidden_states=(
+                        captured
+                        if capture_layer_ids is not None
+                        else ([pre_norm] if return_hidden else None)
+                    ),
+                    shared_kv_states={} if return_shared_kv else None,
+                    gdn_states=transaction,
+                )
+                out._pre_norm = pre_norm
+                out._normed_hidden = normed
+                return out
+            if normed is None:
+                normed = _rms(self.model.norm, pre_norm)
             return LanguageModelOutput(
-                logits=(
-                    None
-                    if skip_logits
-                    else self._logits_from_norm(_rms(self.model.norm, pre_norm))
-                ),
+                logits=self._logits_from_norm(normed),
                 hidden_states=(
                     captured
                     if capture_layer_ids is not None
@@ -2772,7 +2884,7 @@ class LanguageModel(InklingLanguageModel):
             mode="affine",
         )
 
-    def _logits_from_norm(self, h):
+    def _raw_logits_from_norm(self, h):
         # hf_quant_config.json stores BF16 unembedding weights but requires
         # fwd_output_dtype=float32. Promote the product before multiplication;
         # casting BF16 scores afterwards loses the accumulator's low bits.
@@ -2816,6 +2928,10 @@ class LanguageModel(InklingLanguageModel):
             logits = self._quantized_head_f32(h)
             if logits is None:
                 logits = self.lm_head(h)
+        return logits[..., : self.config.unpadded_vocab_size]
+
+    def _logits_from_norm(self, h):
+        logits = self._raw_logits_from_norm(h)
         cap = self.config.final_logit_softcapping
         if cap:
             if (
@@ -2825,10 +2941,9 @@ class LanguageModel(InklingLanguageModel):
                 and h.ndim == 3
                 and h.shape[0] * h.shape[1] <= 15
             ):
-                logits = _softcap(logits, cap)
-            else:
-                logits = mx.tanh(logits / cap) * cap
-        return logits[..., : self.config.unpadded_vocab_size]
+                return _softcap(logits, cap)
+            return mx.tanh(logits / cap) * cap
+        return logits
 
     def make_cache(self):
         return [
@@ -2852,6 +2967,53 @@ class LanguageModel(InklingLanguageModel):
             speculative_verify=True,
         )
         return out.hidden_states[-1], {}, out.gdn_states
+
+    def _normed_from_skip_logits(self, out):
+        normed = getattr(out, "_normed_hidden", None)
+        if normed is not None:
+            return normed
+        pre_norm = getattr(out, "_pre_norm", None)
+        if pre_norm is None:
+            raise RuntimeError("Missing hidden state for Inkling 2 verification")
+        return _rms(self.model.norm, pre_norm)
+
+    def speculative_verify_dflash_hidden(self, inputs, cache, capture_layer_ids):
+        out = self(
+            inputs,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            skip_logits=True,
+            speculative_verify=True,
+        )
+        return out.hidden_states, self._normed_from_skip_logits(out), out.gdn_states
+
+    def speculative_argmax_from_hidden(self, hidden):
+        logits = self._raw_logits_from_norm(hidden)
+        cap = self.config.final_logit_softcapping
+        if cap:
+            if (
+                FAST_DECODE
+                and FAST_SOFTCAP
+                and not self.training
+                and hidden.ndim == 3
+                and hidden.shape[0] * hidden.shape[1] <= 15
+            ):
+                return _softcap_argmax(logits, cap)
+            return mx.argmax(mx.tanh(logits / cap) * cap, axis=-1)
+        return mx.argmax(logits, axis=-1)
+
+    def _plain_greedy_step_with_taps(self, token, cache, capture_layer_ids):
+        out = self(
+            token,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            skip_logits=True,
+        )
+        normed = self._normed_from_skip_logits(out)
+        return (
+            self.speculative_argmax_from_hidden(normed)[:, -1],
+            mx.concatenate(out.hidden_states, axis=-1),
+        )
 
     def rollback_speculative_cache(self, caches, gdn_states, accepted, block_size):
         from ...speculative.cache_state import rollback_speculative_cache

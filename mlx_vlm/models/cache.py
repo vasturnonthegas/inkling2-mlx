@@ -650,6 +650,9 @@ class RotatingKVCache(_BaseCache):
         self.offset = 0
         self.max_size = max_size
         self._idx = 0
+        self._slack_mode = False
+        self._speculation = None
+        self._speculation_generation = 0
 
     def _trim(self, trim_size, v, append=None):
         to_cat = []
@@ -665,6 +668,11 @@ class RotatingKVCache(_BaseCache):
         """
         Rearrange the cache into temporal order, slicing off the end if unused.
         """
+        if getattr(self, "_slack_mode", False):
+            if v is self.keys or v is self.values:
+                win_len = min(self._idx, self.max_size)
+                return v[..., self._idx - win_len : self._idx, :]
+            return v
         if self._idx == v.shape[2]:
             return v
         elif self._idx < self.offset:
@@ -742,7 +750,157 @@ class RotatingKVCache(_BaseCache):
             return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
         return self.keys, self.values
 
+    @property
+    def batch_size(self):
+        return 1 if self.keys is None else int(self.keys.shape[0])
+
+    @property
+    def is_speculating(self):
+        return getattr(self, "_speculation", None) is not None
+
+    def _update_slack(self, keys, values):
+        incoming = int(keys.shape[2])
+        if self.keys is None:
+            cap = self.max_size + max(256, incoming + 16)
+            self.keys = mx.zeros((*keys.shape[:2], cap, keys.shape[3]), keys.dtype)
+            self.values = mx.zeros(
+                (*values.shape[:2], cap, values.shape[3]), values.dtype
+            )
+            self._idx = 0
+            self._slack_mode = True
+        elif self._idx + incoming > self.keys.shape[2]:
+            if getattr(self, "_speculation", None) is not None:
+                raise RuntimeError(
+                    "Speculative RotatingKVCache exceeded reserved slack."
+                )
+            if incoming >= self.max_size:
+                old_k = self._temporal_order(self.keys)
+                old_v = self._temporal_order(self.values)
+                keep_old = min(int(old_k.shape[2]), self.max_size)
+                cap = self.max_size + max(256, incoming + 16)
+                nk = mx.zeros((*keys.shape[:2], cap, keys.shape[3]), keys.dtype)
+                nv = mx.zeros((*values.shape[:2], cap, values.shape[3]), values.dtype)
+                if keep_old > 0:
+                    nk[..., :keep_old, :] = old_k[..., -keep_old:, :]
+                    nv[..., :keep_old, :] = old_v[..., -keep_old:, :]
+                self.keys, self.values, self._idx = nk, nv, keep_old
+            else:
+                keep_old = min(self._idx, self.max_size)
+                cap = max(self.keys.shape[2], self.max_size + max(256, incoming + 16))
+                nk = mx.zeros((*keys.shape[:2], cap, keys.shape[3]), keys.dtype)
+                nv = mx.zeros((*values.shape[:2], cap, values.shape[3]), values.dtype)
+                if keep_old > 0:
+                    nk[..., :keep_old, :] = self.keys[
+                        ..., self._idx - keep_old : self._idx, :
+                    ]
+                    nv[..., :keep_old, :] = self.values[
+                        ..., self._idx - keep_old : self._idx, :
+                    ]
+                self.keys, self.values, self._idx = nk, nv, keep_old
+
+        end = self._idx + incoming
+        self.keys[..., self._idx : end, :] = keys
+        self.values[..., self._idx : end, :] = values
+        self._idx = end
+        self.offset += incoming
+        win_len = min(self._idx, self.max_size + incoming - 1)
+        return (
+            self.keys[..., self._idx - win_len : self._idx, :],
+            self.values[..., self._idx - win_len : self._idx, :],
+        )
+
+    def start_speculation(self, length: int) -> int:
+        if self.keep != 0:
+            raise ValueError("Linear-slack speculation requires keep == 0.")
+        length = int(length)
+        if length < 1:
+            raise ValueError("Speculative cache length must be positive.")
+        slack = max(256, length + 16)
+        if self.keys is not None and not getattr(self, "_slack_mode", False):
+            k = self._temporal_order(self.keys)
+            v = self._temporal_order(self.values)
+            valid = min(int(k.shape[2]), self.max_size)
+            cap = self.max_size + slack
+            nk = mx.zeros((*k.shape[:2], cap, k.shape[3]), k.dtype)
+            nv = mx.zeros((*v.shape[:2], cap, v.shape[3]), v.dtype)
+            if valid > 0:
+                nk[..., :valid, :] = k[..., -valid:, :]
+                nv[..., :valid, :] = v[..., -valid:, :]
+            self.keys, self.values, self._idx, self._slack_mode = nk, nv, valid, True
+        elif self.keys is not None and self._idx + length > self.keys.shape[2]:
+            keep_old = min(self._idx, self.max_size)
+            cap = self.max_size + slack
+            nk = mx.zeros(
+                (*self.keys.shape[:2], cap, self.keys.shape[3]), self.keys.dtype
+            )
+            nv = mx.zeros(
+                (*self.values.shape[:2], cap, self.values.shape[3]), self.values.dtype
+            )
+            if keep_old > 0:
+                nk[..., :keep_old, :] = self.keys[
+                    ..., self._idx - keep_old : self._idx, :
+                ]
+                nv[..., :keep_old, :] = self.values[
+                    ..., self._idx - keep_old : self._idx, :
+                ]
+            self.keys, self.values, self._idx = nk, nv, keep_old
+        gen = getattr(self, "_speculation_generation", 0) + 1
+        self._speculation_generation = gen
+        self._speculation = (gen, length, self.offset, self._idx, self.keys is None)
+        return gen
+
+    def validate_speculation(self, lengths, generation: Optional[int] = None):
+        transaction = getattr(self, "_speculation", None)
+        if transaction is None:
+            raise RuntimeError("No speculative cache transaction is active.")
+        if generation is not None and generation != transaction[0]:
+            raise RuntimeError("Attempted to commit a stale cache transaction.")
+        total = transaction[1]
+        values = _speculative_lengths(lengths, self.batch_size, total)
+        if len(set(values)) > 1:
+            raise RuntimeError("This rotating cache requires uniform acceptance.")
+        if self.offset - transaction[2] != total:
+            raise RuntimeError("Speculative cache offset diverged from block length.")
+        return transaction, values[0]
+
+    def commit_speculation(self, lengths, generation: Optional[int] = None) -> None:
+        transaction, keep = self.validate_speculation(lengths, generation)
+        total = transaction[1]
+        was_empty = transaction[4]
+        if keep == 0 and was_empty:
+            self.keys = None
+            self.values = None
+            self.offset = 0
+            self._idx = 0
+            self._slack_mode = False
+        elif keep < total:
+            trim = total - keep
+            self.offset -= trim
+            self._idx -= trim
+        self._speculation = None
+
+    def abort_speculation(self, generation: Optional[int] = None) -> None:
+        transaction = getattr(self, "_speculation", None)
+        if transaction is None:
+            return
+        if generation is not None and generation != transaction[0]:
+            raise RuntimeError("Attempted to abort a stale cache transaction.")
+        if transaction[4]:
+            self.keys = None
+            self.values = None
+            self.offset = 0
+            self._idx = 0
+            self._slack_mode = False
+        else:
+            self.offset = transaction[2]
+            self._idx = transaction[3]
+        self._speculation = None
+
     def update_and_fetch(self, keys, values):
+        if getattr(self, "_slack_mode", False) or (
+            getattr(self, "_speculation", None) is not None and self.keys is None
+        ):
+            return self._update_slack(keys, values)
         if keys.shape[2] == 1:
             return self._update_in_place(keys, values)
         return self._update_concat(keys, values)
@@ -752,6 +910,12 @@ class RotatingKVCache(_BaseCache):
 
     @property
     def state(self):
+        if getattr(self, "_slack_mode", False) and self.keys is not None:
+            win_len = min(self._idx, self.max_size)
+            return (
+                self.keys[..., self._idx - win_len : self._idx, :],
+                self.values[..., self._idx - win_len : self._idx, :],
+            )
         if self.keys is not None and self.offset < self.keys.shape[2]:
             return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
         else:
@@ -760,6 +924,8 @@ class RotatingKVCache(_BaseCache):
     @state.setter
     def state(self, v):
         self.keys, self.values = v
+        self._slack_mode = False
+        self._speculation = None
 
     @property
     def meta_state(self):
@@ -773,11 +939,22 @@ class RotatingKVCache(_BaseCache):
         )
 
     def prefix_cache_snapshot(self):
+        if getattr(self, "_slack_mode", False):
+            keys, values = self.state
+            idx = 0 if keys is None else int(keys.shape[2])
+            return {
+                "state": (keys, values),
+                "meta_state": tuple(
+                    map(str, (self.keep, self.max_size, self.offset, idx))
+                ),
+            }
         return {"state": (self.keys, self.values), "meta_state": self.meta_state}
 
     def prefix_cache_restore(self, snapshot):
         self.keys, self.values = snapshot["state"]
         self.meta_state = snapshot["meta_state"]
+        self._slack_mode = False
+        self._speculation = None
 
     def prefix_cache_merge(self, rows, prefix_lens):
         if all(isinstance(c, RotatingKVCache) for c in rows):
@@ -818,6 +995,13 @@ class RotatingKVCache(_BaseCache):
                 return None
             # May need a mask for when window_size < max_size
             if self.offset >= window_size and self.max_size > window_size:
+                if getattr(self, "_slack_mode", False):
+                    mask_size = (
+                        min(self._idx + 1, self.max_size)
+                        if self.offset >= self.max_size
+                        else self.offset + 1
+                    )
+                    return mx.arange(mask_size) >= (mask_size - window_size)
                 idx = self._idx
                 if idx >= self.max_size:
                     idx = 0
@@ -1104,6 +1288,8 @@ class ArraysCache(_BaseCache):
         _, source, width = record
         if len(set(lengths)) == 1:
             keep = lengths[0]
+            if source.shape[0] == 1:
+                return source[:, keep : keep + width]
             return mx.contiguous(source[:, keep : keep + width])
         positions = mx.array(lengths, dtype=mx.int32)[:, None] + mx.arange(width)
         positions = positions.reshape(*positions.shape, *([1] * (source.ndim - 2)))
@@ -1170,16 +1356,23 @@ class ArraysCache(_BaseCache):
         total = transaction["length"]
 
         initial_state = transaction["initial_state"]
-        for index, record in transaction["records"].items():
-            if record[0] == "states":
-                self.cache[index] = self._select_speculative_states(
-                    record,
-                    initial_state[index],
-                    lengths,
-                    total,
-                )
-            else:
-                self.cache[index] = self._select_speculative_window(record, lengths)
+        uniform = len(set(lengths)) == 1
+        keep = lengths[0] if uniform else None
+        if keep == total and self._lengths is None:
+            pass
+        elif keep == 0:
+            self.cache = list(initial_state)
+        else:
+            for index, record in transaction["records"].items():
+                if record[0] == "states":
+                    self.cache[index] = self._select_speculative_states(
+                        record,
+                        initial_state[index],
+                        lengths,
+                        total,
+                    )
+                else:
+                    self.cache[index] = self._select_speculative_window(record, lengths)
         self._restore_speculative_metadata(
             lengths,
             transaction["initial_metadata"],

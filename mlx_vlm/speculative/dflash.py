@@ -23,6 +23,54 @@ from .common import (
 )
 
 
+def choose_inkling_block_size(
+    draft_model: nn.Module,
+    requested_block_total: int,
+    remaining_budget: int,
+    *,
+    explicit: bool = False,
+) -> int:
+    """Select block size from {4, 6, 8} for Inkling 2 drafters."""
+    trained = int(draft_model.config.block_size)
+    ceiling = min(trained, int(requested_block_total), int(remaining_budget))
+    if ceiling <= 1 or explicit:
+        return ceiling
+
+    accept_lens = getattr(draft_model, "accept_lens", None) or []
+    draft_lens = getattr(draft_model, "draft_lens", None) or []
+    recent = [
+        (float(a), int(d))
+        for a, d in zip(accept_lens[-4:], draft_lens[-4:])
+        if int(d) > 0
+    ]
+    low = min(4, ceiling)
+    if not recent:
+        return low
+
+    last_block = min(ceiling, max(low, recent[-1][1] + 1))
+    if last_block <= 4:
+        current = low
+    elif last_block <= 6:
+        current = min(6, ceiling)
+    else:
+        current = min(8, ceiling)
+
+    drafted = sum(d for _, d in recent)
+    accepted = sum(a for a, _ in recent)
+    accept_rate = accepted / drafted
+    full_hit_rate = sum(1 for a, d in recent if a >= d) / len(recent)
+
+    if current == 8 and accept_rate < 0.52:
+        return min(6, ceiling)
+    if current == 6 and accept_rate < 0.42:
+        return low
+    if len(recent) >= 2 and current == 4 and ceiling >= 6 and accept_rate >= 0.65:
+        return min(6, ceiling)
+    if len(recent) >= 2 and current == 6 and ceiling >= 8 and accept_rate >= 0.60:
+        return min(8, ceiling)
+    return min(ceiling, current)
+
+
 def _dflash_next_block_size(
     draft_model: nn.Module,
     requested_block_total: int,
@@ -509,9 +557,13 @@ class DFlashBatch:
         self.cache = cache
         self.hidden = unpad_hidden(hidden, cache)
         self.bonus = bonus.reshape(-1).tolist()
+        self.explicit_block_size = block_size is not None
         self.block_size = _dflash_block_total(draft, block_size)
         choose_ceiling = getattr(draft, "choose_block_ceiling", None)
-        if callable(choose_ceiling):
+        if callable(choose_ceiling) and (
+            not self.explicit_block_size
+            or not callable(getattr(draft, "choose_next_block_size", None))
+        ):
             self.block_size = choose_ceiling(int(hidden.shape[1]), self.block_size)
         self.initial_block_size = getattr(draft, "dflash_initial_block_size", None)
         choose_initial = getattr(draft, "choose_initial_block_size", None)
@@ -592,9 +644,15 @@ class DFlashBatch:
     def step(self, budgets, positions, thinking_budget_criteria=None):
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
-        block_size = _dflash_next_block_size(
-            self.draft, self.block_size, max(budgets) + 1, self.initial_block_size
-        )
+        choose_next = getattr(self.draft, "choose_next_block_size", None)
+        if callable(choose_next):
+            block_size = choose_next(
+                self.block_size, max(budgets) + 1, explicit=self.explicit_block_size
+            )
+        else:
+            block_size = _dflash_next_block_size(
+                self.draft, self.block_size, max(budgets) + 1, self.initial_block_size
+            )
         sampler = self.sampler
         row_ids = [0] * len(budgets)
         if not self.greedy and self.positioned_sampling:
@@ -737,9 +795,13 @@ def _dflash_rounds(
     lm = model.language_model if hasattr(model, "language_model") else model
 
     target_layer_ids = list(draft_model.config.target_layer_ids)
+    explicit_block_size = draft_block_size is not None
+    choose_next = getattr(draft_model, "choose_next_block_size", None)
     block_total = _dflash_block_total(draft_model, draft_block_size)
     choose_block_ceiling = getattr(draft_model, "choose_block_ceiling", None)
-    if callable(choose_block_ceiling):
+    if callable(choose_block_ceiling) and (
+        not explicit_block_size or not callable(choose_next)
+    ):
         block_total = choose_block_ceiling(int(hidden.shape[1]), block_total)
     initial_block_size = getattr(draft_model, "dflash_initial_block_size", None)
     choose_initial_block_size = getattr(draft_model, "choose_initial_block_size", None)
@@ -805,12 +867,17 @@ def _dflash_rounds(
                 round_start = time.perf_counter()
                 continue
 
-        bs = _dflash_next_block_size(
-            draft_model,
-            block_total,
-            max_tokens - emitted + 1,
-            (initial_block_size if use_model_initial_block_size else None),
-        )
+        if callable(choose_next):
+            bs = choose_next(
+                block_total, max_tokens - emitted + 1, explicit=explicit_block_size
+            )
+        else:
+            bs = _dflash_next_block_size(
+                draft_model,
+                block_total,
+                max_tokens - emitted + 1,
+                (initial_block_size if use_model_initial_block_size else None),
+            )
         if bs <= 1:
             break
 
@@ -916,7 +983,9 @@ def _dflash_rounds(
                 return
         if auto is not None:
             now = time.perf_counter()
-            auto.spec_done(len(new_tokens), now - round_start)
+            auto.spec_done(
+                len(new_tokens), now - round_start, int(draft_tokens.shape[1])
+            )
             round_start = now
 
         verify_out = None
@@ -957,30 +1026,53 @@ class _DraftAutoOff:
 
     def __init__(self):
         self.rounds = []  # (tokens, seconds) since the last plain span
+        self.accepts = []  # (accepted_drafts, drafted) since the last plain span
         self.plain_rate = None
         self.span = self.SPAN
         self.skipped_first = False
 
-    def spec_done(self, tokens, seconds):
+    def spec_done(self, tokens, seconds, drafted=0):
         if not self.skipped_first:  # the first round includes compile time
             self.skipped_first = True
             return
         self.rounds.append((int(tokens), float(seconds)))
         del self.rounds[: -self.WINDOW]
+        if int(drafted) > 0:
+            self.accepts.append((max(0, int(tokens) - 1), int(drafted)))
+            del self.accepts[: -self.WINDOW]
 
     def spec_rate(self):
         seconds = sum(r[1] for r in self.rounds)
         return sum(r[0] for r in self.rounds) / seconds if seconds > 0 else None
 
+    def _accept_rate(self):
+        drafted = sum(d for _, d in self.accepts)
+        return sum(a for a, _ in self.accepts) / drafted if drafted > 0 else None
+
     def plain_span(self, emitted, max_tokens):
         left = max_tokens - emitted
-        if left < 8 or emitted < self.WARM:
+        if left < 8:
             return 0
-        need = self.SPEC_ROUNDS if self.plain_rate is None else self.PROBE
-        if len(self.rounds) < need:
+        acc_rate = self._accept_rate() if self.MARGIN <= 1.0 else None
+        early_low = (
+            acc_rate is not None
+            and max_tokens > self.WARM
+            and acc_rate < 0.35
+            and len(self.rounds) >= (self.SPEC_ROUNDS if self.plain_rate is None else 2)
+        )
+        if emitted < self.WARM and not early_low:
             return 0
         if self.plain_rate is None:
+            if len(self.rounds) < self.SPEC_ROUNDS:
+                return 0
+            if acc_rate is not None and acc_rate >= 0.48:
+                return 0
             return min(self.FIRST, left)
+        need = self.PROBE
+        if acc_rate is not None and acc_rate < 0.25 and len(self.rounds) >= 2:
+            need = 2
+        if len(self.rounds) < need:
+            return 0
         rate = self.spec_rate()
         if rate >= self.plain_rate * self.MARGIN:
             self.span = self.SPAN
@@ -996,6 +1088,7 @@ class _DraftAutoOff:
                 rate if self.plain_rate is None else 0.5 * (self.plain_rate + rate)
             )
         self.rounds = []
+        self.accepts = []
 
 
 class _plain_decode_block:
@@ -1022,6 +1115,13 @@ class _plain_decode_block:
 
     def _step(self, token, position):
         with mx.stream(generation_stream):
+            if self.greedy:
+                greedy_taps = getattr(self.lm, "_plain_greedy_step_with_taps", None)
+                if callable(greedy_taps):
+                    nxt, captured = greedy_taps(token, self.cache, self.taps)
+                    nxt = nxt.reshape(1, 1).astype(self.dtype)
+                    mx.async_eval(nxt, captured)
+                    return nxt, captured
             out = self.lm(token, cache=self.cache, capture_layer_ids=self.taps)
             logits = out.logits[:, -1]
             if self.greedy:
@@ -1092,9 +1192,13 @@ def _dflash_rounds_batch(
     B = first_bonus.shape[0]
     row_ids = list(range(B)) if row_ids is None else list(row_ids)
     target_layer_ids = list(draft_model.config.target_layer_ids)
+    explicit_block_size = draft_block_size is not None
+    choose_next = getattr(draft_model, "choose_next_block_size", None)
     block_total = _dflash_block_total(draft_model, draft_block_size)
     choose_block_ceiling = getattr(draft_model, "choose_block_ceiling", None)
-    if callable(choose_block_ceiling):
+    if callable(choose_block_ceiling) and (
+        not explicit_block_size or not callable(choose_next)
+    ):
         block_total = choose_block_ceiling(int(hidden.shape[1]), block_total)
     initial_block_size = getattr(draft_model, "dflash_initial_block_size", None)
     choose_initial_block_size = getattr(draft_model, "choose_initial_block_size", None)
@@ -1140,12 +1244,15 @@ def _dflash_rounds_batch(
             max(1, max_tokens - emitted[active_idx[j]] + 1)
             for j in range(len(active_idx))
         ]
-        bs = _dflash_next_block_size(
-            draft_model,
-            block_total,
-            min(remaining),
-            initial_block_size,
-        )
+        if callable(choose_next):
+            bs = choose_next(block_total, min(remaining), explicit=explicit_block_size)
+        else:
+            bs = _dflash_next_block_size(
+                draft_model,
+                block_total,
+                min(remaining),
+                initial_block_size,
+            )
         if bs <= 1:
             break
 
