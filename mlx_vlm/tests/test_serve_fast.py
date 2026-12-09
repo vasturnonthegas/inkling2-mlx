@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +16,9 @@ SERVE_FAST_PATH = REPO_ROOT / "scripts" / "serve-fast"
 
 
 def _load_serve_fast():
-    loader = importlib.machinery.SourceFileLoader("serve_fast_mod", str(SERVE_FAST_PATH))
+    loader = importlib.machinery.SourceFileLoader(
+        "serve_fast_mod", str(SERVE_FAST_PATH)
+    )
     spec = importlib.util.spec_from_loader("serve_fast_mod", loader)
     mod = importlib.util.module_from_spec(spec)
     sys.modules["serve_fast_mod"] = mod
@@ -70,13 +71,26 @@ def test_dry_run_commands():
 def test_health_readiness_parsers():
     sf = _load_serve_fast()
     assert sf.is_health_ready("qwen4", 503, {}) == (False, "http_503")
-    assert sf.is_health_ready("qwen4", 200, {"status": "ok", "warming": True}) == (False, "warming")
-    assert sf.is_health_ready("qwen4", 200, {"status": "ok", "warming": False}) == (True, "ready")
+    assert sf.is_health_ready("qwen4", 200, {"status": "ok", "warming": True}) == (
+        False,
+        "warming",
+    )
+    assert sf.is_health_ready("qwen4", 200, {"status": "ok", "warming": False}) == (
+        True,
+        "ready",
+    )
 
     assert sf.is_health_ready(
         "inkling",
         200,
-        {"status": "healthy", "preload_in_progress": True, "model_load_progress": {"stage": "evaluating_layers", "stage_percent": 50.0}},
+        {
+            "status": "healthy",
+            "preload_in_progress": True,
+            "model_load_progress": {
+                "stage": "evaluating_layers",
+                "stage_percent": 50.0,
+            },
+        },
     ) == (False, "evaluating_layers (50.0%)")
     assert sf.is_health_ready(
         "inkling",
@@ -91,7 +105,12 @@ def test_ollama_unload_and_status_contention(monkeypatch):
     sf = _load_serve_fast()
     stopped = []
     generated = []
-    ps_state = [[{"name": "qwen3.8:27b", "size": 18e9, "size_vram": 18e9}, {"name": "inkling-2-mini:latest", "size": 20e9, "size_vram": 20e9}]]
+    ps_state = [
+        [
+            {"name": "qwen3.8:27b", "size": 18e9, "size_vram": 18e9},
+            {"name": "inkling-2-mini:latest", "size": 20e9, "size_vram": 20e9},
+        ]
+    ]
 
     def fake_ollama_ps(url="http://127.0.0.1:11434"):
         return True, list(ps_state[0])
@@ -204,9 +223,13 @@ def test_stream_openai_chat_payload_per_backend(monkeypatch):
         return FakeResp()
 
     monkeypatch.setattr(sf.urllib.request, "urlopen", fake_urlopen)
-    sf._stream_openai_chat("http://127.0.0.1:11434", "inkling-2-mini:latest", "hi", 16, backend="ollama")
+    sf._stream_openai_chat(
+        "http://127.0.0.1:11434", "inkling-2-mini:latest", "hi", 16, backend="ollama"
+    )
     assert "reasoning_effort" not in captured["payload"]
-    sf._stream_openai_chat("http://127.0.0.1:8080", "inkling2", "hi", 16, backend="inkling")
+    sf._stream_openai_chat(
+        "http://127.0.0.1:8080", "inkling2", "hi", 16, backend="inkling"
+    )
     assert captured["payload"]["reasoning_effort"] == "none"
 
 
@@ -215,12 +238,30 @@ def test_pick_served_model_id_per_backend(monkeypatch):
 
     def fake_http_json(url, payload=None, timeout=3.0):
         if "11434" in url:
-            return 200, {"data": [{"id": "nomic-embed-text:latest"}, {"id": "inkling-2-mini:latest"}]}
+            return 200, {
+                "data": [
+                    {"id": "nomic-embed-text:latest"},
+                    {"id": "inkling-2-mini:latest"},
+                ]
+            }
         if "18080" in url:
             return 200, {"data": [{"id": "ba5acde"}, {"id": "qwen4"}]}
         return 200, {"data": [{"id": "/tmp/inkling2-4bit-mixed"}]}
 
     monkeypatch.setattr(sf, "http_json", fake_http_json)
-    assert sf._pick_served_model_id("http://127.0.0.1:11434", "inkling-2-mini:latest", backend="ollama") == "inkling-2-mini:latest"
-    assert sf._pick_served_model_id("http://127.0.0.1:18080", "qwen4", backend="qwen4") == "qwen4"
-    assert sf._pick_served_model_id("http://127.0.0.1:8080", "Inkling-2-Mini", backend="inkling") == "/tmp/inkling2-4bit-mixed"
+    assert (
+        sf._pick_served_model_id(
+            "http://127.0.0.1:11434", "inkling-2-mini:latest", backend="ollama"
+        )
+        == "inkling-2-mini:latest"
+    )
+    assert (
+        sf._pick_served_model_id("http://127.0.0.1:18080", "qwen4", backend="qwen4")
+        == "qwen4"
+    )
+    assert (
+        sf._pick_served_model_id(
+            "http://127.0.0.1:8080", "Inkling-2-Mini", backend="inkling"
+        )
+        == "/tmp/inkling2-4bit-mixed"
+    )

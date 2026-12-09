@@ -12,6 +12,22 @@ def _no_rope(x, offset=0):
     return x
 
 
+@mx.compile
+def _grouped_dynamic_convolve_k2(
+    blocks: mx.array,
+    dynamic: mx.array,
+    base: mx.array,
+) -> mx.array:
+    groups, group_size = blocks.shape[2], blocks.shape[3]
+    k0 = base[0].reshape(1, 1, groups, group_size).astype(blocks.dtype)
+    k1 = base[1].reshape(1, 1, groups, group_size).astype(blocks.dtype)
+    out = (k0 + dynamic[:, :, 0]) * blocks
+    if blocks.shape[1] > 1:
+        shifted = mx.concatenate([mx.zeros_like(blocks[:, :1]), blocks[:, :-1]], axis=1)
+        out = out + (k1 + dynamic[:, :, 1]) * shifted
+    return out.reshape(blocks.shape[0], blocks.shape[1], groups * group_size)
+
+
 def _grouped_dynamic_convolve(
     hidden: mx.array,
     dynamic: mx.array,
@@ -22,6 +38,8 @@ def _grouped_dynamic_convolve(
     groups = hidden_size // group_size
     blocks = hidden.reshape(batch, length, groups, group_size)
     dynamic = dynamic.reshape(batch, length, base.shape[0], groups, 1)
+    if base.shape[0] == 2:
+        return _grouped_dynamic_convolve_k2(blocks, dynamic, base)
     output = mx.zeros_like(blocks)
     for offset in range(base.shape[0]):
         values = (
@@ -108,6 +126,34 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         return residual + self.mlp_conv.finish(self.mlp(x), kernel)
 
 
+@mx.compile
+def _selector_greedy_step(
+    pred_emb: mx.array,
+    hidden_pos: mx.array,
+    succ_emb: mx.array,
+    unary_pos: mx.array,
+    cand_pos: mx.array,
+) -> mx.array:
+    edges = mx.sum(pred_emb[:, None] * hidden_pos[:, None] * succ_emb, axis=-1)
+    selected = mx.argmax(unary_pos + edges, axis=-1)
+    return mx.take_along_axis(cand_pos, selected[:, None], axis=-1)[:, 0]
+
+
+@mx.compile
+def _selector_greedy_step_softcap(
+    pred_emb: mx.array,
+    hidden_pos: mx.array,
+    succ_emb: mx.array,
+    unary_pos: mx.array,
+    cand_pos: mx.array,
+    softcap: float,
+) -> mx.array:
+    edges = mx.sum(pred_emb[:, None] * hidden_pos[:, None] * succ_emb, axis=-1)
+    scores = mx.tanh((unary_pos + edges) / softcap) * softcap
+    selected = mx.argmax(scores, axis=-1)
+    return mx.take_along_axis(cand_pos, selected[:, None], axis=-1)[:, 0]
+
+
 class CandidateSelector(nn.Module):
     def __init__(self, config: DFlash2Config):
         super().__init__()
@@ -135,24 +181,44 @@ class CandidateSelector(nn.Module):
         candidates = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k :]
         unary = mx.take_along_axis(logits, candidates, axis=-1)
         hidden = self.hidden_projection(hidden)
+        cand_emb = self.successor_codebook(candidates)
         predecessor = anchor_ids.reshape(-1)
         path = []
         sample_proposal = getattr(sampler, "sample_proposal", None)
+        if not callable(sample_proposal):
+            cap = float(self.softcap) if self.softcap else None
+            for position in range(hidden.shape[1]):
+                pred_emb = self.predecessor_codebook(predecessor)
+                if cap is not None:
+                    predecessor = _selector_greedy_step_softcap(
+                        pred_emb,
+                        hidden[:, position],
+                        cand_emb[:, position],
+                        unary[:, position],
+                        candidates[:, position],
+                        cap,
+                    )
+                else:
+                    predecessor = _selector_greedy_step(
+                        pred_emb,
+                        hidden[:, position],
+                        cand_emb[:, position],
+                        unary[:, position],
+                        candidates[:, position],
+                    )
+                path.append(predecessor)
+            return mx.stack(path, axis=1)
         for position in range(hidden.shape[1]):
             edges = mx.sum(
                 self.predecessor_codebook(predecessor)[:, None]
                 * hidden[:, position, None]
-                * self.successor_codebook(candidates[:, position]),
+                * cand_emb[:, position],
                 axis=-1,
             )
             scores = unary[:, position] + edges
             if self.softcap:
                 scores = mx.tanh(scores / self.softcap) * self.softcap
-            selected = (
-                sample_proposal(scores)
-                if callable(sample_proposal)
-                else mx.argmax(scores, axis=-1)
-            ).reshape(-1)
+            selected = sample_proposal(scores).reshape(-1)
             predecessor = mx.take_along_axis(
                 candidates[:, position], selected[:, None], axis=-1
             )[:, 0]
@@ -177,6 +243,45 @@ class DFlash2DraftModel(DFlashDraftModel):
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
+        self._is_inkling_target = False
+
+    def choose_block_ceiling(
+        self, context_length: int, requested_block_size: int
+    ) -> int:
+        if getattr(self, "_is_inkling_target", False):
+            return min(
+                int(self.config.block_size),
+                max(int(requested_block_size), min(8, int(self.config.block_size))),
+            )
+        return int(requested_block_size)
+
+    def choose_next_block_size(
+        self,
+        requested_block_total: int,
+        remaining_budget: int,
+        *,
+        explicit: bool = False,
+    ) -> int:
+        if getattr(self, "_is_inkling_target", False):
+            from ...dflash import choose_inkling_block_size
+
+            return choose_inkling_block_size(
+                self, requested_block_total, remaining_budget, explicit=explicit
+            )
+        if explicit:
+            return min(
+                int(self.config.block_size),
+                int(requested_block_total),
+                int(remaining_budget),
+            )
+        from ...dflash import _dflash_next_block_size
+
+        return _dflash_next_block_size(
+            self,
+            requested_block_total,
+            remaining_budget,
+            self.dflash_initial_block_size,
+        )
 
     def validate_target_compatibility(self, target_model) -> None:
         lm = _inkling_target(target_model)
@@ -198,6 +303,7 @@ class DFlash2DraftModel(DFlashDraftModel):
     def bind(self, target_model) -> "DFlash2DraftModel":
         self.validate_target_compatibility(target_model)
         lm = _inkling_target(target_model)
+        self._is_inkling_target = lm is not None
         if lm is None:
             super().bind(target_model)
             return self
@@ -247,6 +353,9 @@ class DFlash2DraftModel(DFlashDraftModel):
         count = int(block_size) - 1
         if count <= 0:
             return mx.zeros((len(anchors), 0), dtype=token_dtype)
+        hidden = [
+            self._trim_sliding_target_hidden(h, c) for h, c in zip(hidden, caches)
+        ]
         anchor = mx.array(anchors, dtype=token_dtype)
         masks = mx.full(
             (len(anchors), count), int(self.config.mask_token_id), dtype=token_dtype

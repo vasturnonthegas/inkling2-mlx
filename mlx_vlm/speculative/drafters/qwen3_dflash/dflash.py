@@ -318,12 +318,28 @@ class DFlashDraftModel(nn.Module):
         draft_hidden = self._hidden(block, hidden, cache)
         return self.argmax_from_hidden(draft_hidden[:, 1:]).astype(token_dtype)
 
+    def _trim_sliding_target_hidden(
+        self, target_hidden: mx.array, cache: List[KVCache]
+    ) -> mx.array:
+        if self.layers and all(
+            layer.self_attn.is_sliding and layer.self_attn.sliding_window is not None
+            for layer in self.layers
+        ):
+            max_keep = max(layer.self_attn.sliding_window - 1 for layer in self.layers)
+            if target_hidden.shape[1] > max_keep:
+                skip = target_hidden.shape[1] - max_keep
+                target_hidden = target_hidden[:, skip:]
+                for c in cache:
+                    c.offset += skip
+        return target_hidden
+
     def _hidden(
         self,
         inputs: mx.array,
         target_hidden: mx.array,
         cache: List[KVCache],
     ) -> mx.array:
+        target_hidden = self._trim_sliding_target_hidden(target_hidden, cache)
         h = self._embed_input_tokens(inputs)
         h_ctx = self.hidden_norm(self.fc(target_hidden))
         projected_context = self._project_context_kv(h_ctx)

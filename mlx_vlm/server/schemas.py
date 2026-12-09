@@ -1253,13 +1253,15 @@ class CompletionRequest(FlexibleBaseModel):
         None, description="Per-request stop token IDs."
     )
     ignore_eos: bool = Field(
-        False, description="Ignore model EOS tokens (still respects explicit stop_token_ids)."
+        False,
+        description="Ignore model EOS tokens (still respects explicit stop_token_ids).",
     )
     skip_special_tokens: bool = Field(
         True, description="Whether to omit special tokens from decoded choice text."
     )
     add_special_tokens: Optional[bool] = Field(
-        None, description="Whether to add special tokens when tokenizing string prompts."
+        None,
+        description="Whether to add special tokens when tokenizing string prompts.",
     )
     include_stop_str_in_output: bool = Field(
         False, description="Include matched stop string/token text in choice.text."

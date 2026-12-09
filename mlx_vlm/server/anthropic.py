@@ -49,6 +49,8 @@ def _maybe_clear_idle_cache():
     if runtime.response_generator is None:
         mx.clear_cache()
         gc.collect()
+
+
 _read_tenant_id = None
 _preflight_stream_context_budget = None
 _as_plain_dict = None

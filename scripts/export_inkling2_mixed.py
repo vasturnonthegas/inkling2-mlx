@@ -70,9 +70,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Destination directory for exported MLX checkpoint (or staged checkpoint with --stage-only).",
     )
     p.add_argument("--bits", type=int, choices=SUPPORTED_BASE_BITS, default=6)
-    p.add_argument(
-        "--group-size", type=int, choices=SUPPORTED_GROUP_SIZES, default=64
-    )
+    p.add_argument("--group-size", type=int, choices=SUPPORTED_GROUP_SIZES, default=64)
     p.add_argument(
         "--sensitive-precision",
         choices=SUPPORTED_SENSITIVE_PRECISIONS,

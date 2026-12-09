@@ -13,7 +13,70 @@ import numpy as np
 
 from ....models.cache import KVCache, RotatingKVCache
 from ....models.wide_linear import native_wide_linear
+from ...dflash import choose_inkling_block_size
 from .config import ModelConfig
+
+
+@mx.compile
+def _draft_swiglu(gate, up):
+    return (nn.silu(gate.astype(mx.float32)) * up.astype(mx.float32)).astype(gate.dtype)
+
+
+@mx.compile
+def _layer_pre_attn(x, residual, norm_w, eps):
+    summed = x.astype(mx.float32) + residual.astype(mx.float32)
+    return mx.fast.rms_norm(summed, norm_w, eps).astype(x.dtype), summed.astype(x.dtype)
+
+
+@mx.compile
+def _layer_pre_attn_first(x, norm_w, eps):
+    return mx.fast.rms_norm(x, norm_w, eps).astype(x.dtype), x
+
+
+@mx.compile
+def _layer_pre_mlp(x, residual, norm_w, eps):
+    summed = x.astype(mx.float32) + residual.astype(mx.float32)
+    return mx.fast.rms_norm(summed, norm_w, eps).astype(x.dtype), summed.astype(x.dtype)
+
+
+@mx.compile
+def _dflare_mix(hidden, alpha_row, norm_w, eps, hidden_size):
+    features = hidden.reshape(*hidden.shape[:2], -1, hidden_size).astype(mx.float32)
+    mixed = mx.zeros_like(features[:, :, 0])
+    for i in range(features.shape[2]):
+        mixed = mixed + features[:, :, i] * alpha_row[i].astype(mx.float32)
+    return mx.fast.rms_norm(mixed, norm_w, eps).astype(hidden.dtype)
+
+
+@mx.compile
+def _markov_context(hidden, f_rnn, w_ctx, b_ctx):
+    inputs = mx.concatenate([hidden, mx.broadcast_to(f_rnn, hidden.shape)], axis=-1)
+    return inputs.astype(mx.float32) @ w_ctx + b_ctx
+
+
+@mx.compile
+def _markov_rnn_step(state, emb, w_rec, context):
+    inputs = mx.concatenate([state, emb], axis=-1)
+    raw = (inputs.astype(mx.float32) @ w_rec + context).astype(state.dtype)
+    gate, candidate, output = mx.split(raw, 3, axis=-1)
+    gate = mx.sigmoid(gate.astype(mx.float32)).astype(state.dtype)
+    candidate = mx.tanh(candidate.astype(mx.float32)).astype(state.dtype)
+    state = gate * state + (1 - gate) * candidate
+    latent = mx.tanh(output.astype(mx.float32)).astype(state.dtype)
+    return state, latent
+
+
+@mx.compile
+def _markov_greedy_softcap_argmax(base_i, bias, cap):
+    logits = base_i + bias
+    return mx.argmax(
+        (cap * mx.tanh(logits.astype(mx.float32) / cap)).astype(logits.dtype), axis=-1
+    )
+
+
+@mx.compile
+def _softcap_bf16(logits, cap):
+    return (cap * mx.tanh(logits.astype(mx.float32) / cap)).astype(logits.dtype)
 
 
 def _rowwise_linear(module, x):
@@ -97,6 +160,9 @@ class DraftMLP(nn.Module):
         )
 
     def __call__(self, x):
+        if not self.training:
+            act = _draft_swiglu(self.gate_proj(x), self.up_proj(x)).astype(x.dtype)
+            return self.down_proj(act)
         gate, up = self.gate_proj(x).astype(mx.float32), self.up_proj(x).astype(
             mx.float32
         )
@@ -112,6 +178,30 @@ class DraftLayer(nn.Module):
         self.mlp = DraftMLP(config)
 
     def __call__(self, x, residual, context, cache):
+        if (
+            not self.training
+            and type(self.input_layernorm) is nn.RMSNorm
+            and type(self.post_attention_layernorm) is nn.RMSNorm
+        ):
+            if residual is None:
+                normed, residual = _layer_pre_attn_first(
+                    x, self.input_layernorm["weight"], self.input_layernorm.eps
+                )
+            else:
+                normed, residual = _layer_pre_attn(
+                    x,
+                    residual,
+                    self.input_layernorm["weight"],
+                    self.input_layernorm.eps,
+                )
+            x = self.self_attn(normed, context, cache)
+            normed_mlp, residual = _layer_pre_mlp(
+                x,
+                residual,
+                self.post_attention_layernorm["weight"],
+                self.post_attention_layernorm.eps,
+            )
+            return self.mlp(normed_mlp), residual
         # Fused add/RMSNorm normalizes the unrounded sum, but stores BF16 residuals.
         summed = (
             x
@@ -130,11 +220,25 @@ class MarkovHead(nn.Module):
     def __init__(self, config):
         super().__init__()
         rank, hidden = config.markov_rank, config.hidden_size
+        self.unpadded_vocab_size = int(config.unpadded_vocab_size)
         self.markov_w1 = nn.Embedding(config.vocab_size, rank)
         self.rnn_proj = nn.Linear(2 * rank + 2 * hidden, 3 * rank)
         self.hidden_out = nn.Linear(rank, hidden)
         self.dflare_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
         self._fold_weight = self._fold_bias = None
+        self._fold_weight_u = self._fold_bias_u = None
+
+    def _rnn_weights_f32(self):
+        rank = self.markov_w1.weight.shape[1]
+        weight, bias = self.rnn_proj.weight, self.rnn_proj.bias
+        cached = vars(self).get("_rnn_f32_cache")
+        if cached is not None and cached[0] is weight and cached[1] is bias:
+            return cached[2], cached[3], cached[4]
+        w_rec = weight[:, : 2 * rank].astype(mx.float32).T
+        w_ctx = weight[:, 2 * rank :].astype(mx.float32).T
+        b_ctx = bias.astype(mx.float32)
+        object.__setattr__(self, "_rnn_f32_cache", (weight, bias, w_rec, w_ctx, b_ctx))
+        return w_rec, w_ctx, b_ctx
 
     def fold(self, lm_head):
         # Match the reference's one-time FP64 folding, bounded to vocabulary tiles.
@@ -164,30 +268,44 @@ class MarkovHead(nn.Module):
         self._fold_weight, self._fold_bias = mx.concatenate(weights), mx.concatenate(
             biases
         )
+        v = min(self.unpadded_vocab_size, int(self._fold_weight.shape[0]))
+        self._fold_weight_u = self._fold_weight[:v]
+        self._fold_bias_u = self._fold_bias[:v]
         mx.eval(self._fold_weight, self._fold_bias)
 
     def context(self, hidden, f_rnn):
-        rank = self.markov_w1.weight.shape[1]
-        inputs = mx.concatenate([hidden, mx.broadcast_to(f_rnn, hidden.shape)], axis=-1)
-        return inputs.astype(mx.float32) @ self.rnn_proj.weight[:, 2 * rank :].astype(
-            mx.float32
-        ).T + self.rnn_proj.bias.astype(mx.float32)
+        _, w_ctx, b_ctx = self._rnn_weights_f32()
+        return _markov_context(hidden, f_rnn, w_ctx, b_ctx)
 
     def step(self, state, previous, context):
-        rank = state.shape[-1]
-        inputs = mx.concatenate([state, self.markov_w1(previous)], axis=-1)
-        raw = (
-            inputs.astype(mx.float32)
-            @ self.rnn_proj.weight[:, : 2 * rank].astype(mx.float32).T
-            + context
-        ).astype(state.dtype)
-        gate, candidate, output = mx.split(raw, 3, axis=-1)
-        gate = mx.sigmoid(gate.astype(mx.float32)).astype(state.dtype)
-        candidate = mx.tanh(candidate.astype(mx.float32)).astype(state.dtype)
-        state = gate * state + (1 - gate) * candidate
-        latent = mx.tanh(output.astype(mx.float32)).astype(state.dtype)
+        w_rec, _, _ = self._rnn_weights_f32()
+        state, latent = _markov_rnn_step(
+            state, self.markov_w1(previous), w_rec, context
+        )
         bias = mx.addmm(self._fold_bias, latent, self._fold_weight.T)
         return state, bias
+
+    def step_greedy(self, state, previous, context, base_i, cap):
+        w_rec, _, _ = self._rnn_weights_f32()
+        state, latent = _markov_rnn_step(
+            state, self.markov_w1(previous), w_rec, context
+        )
+        fw = (
+            self._fold_weight_u
+            if self._fold_weight_u is not None
+            else self._fold_weight[: base_i.shape[-1]]
+        )
+        fb = (
+            self._fold_bias_u
+            if self._fold_bias_u is not None
+            else self._fold_bias[: base_i.shape[-1]]
+        )
+        bias = mx.addmm(fb, latent, fw.T)
+        if cap:
+            tok = _markov_greedy_softcap_argmax(base_i, bias, float(cap))
+        else:
+            tok = mx.argmax(base_i + bias, axis=-1)
+        return state, tok.reshape(-1)
 
 
 class Model(nn.Module):
@@ -252,6 +370,21 @@ class Model(nn.Module):
         return self.make_cache()
 
     def mix(self, hidden, row, norm):
+        if not self.training and type(norm) is nn.RMSNorm:
+            fw = self.fuse_weight
+            cached = vars(self).get("_fuse_alpha_cache")
+            if cached is not None and cached[0] is fw and cached[1] == hidden.dtype:
+                alpha = cached[2]
+            else:
+                alpha = mx.softmax(fw.astype(mx.float32), axis=-1).astype(hidden.dtype)
+                object.__setattr__(self, "_fuse_alpha_cache", (fw, hidden.dtype, alpha))
+            return _dflare_mix(
+                hidden,
+                alpha[row],
+                norm["weight"],
+                norm.eps,
+                self.config.hidden_size,
+            )
         features = hidden.reshape(
             *hidden.shape[:2], -1, self.config.hidden_size
         ).astype(mx.float32)
@@ -262,6 +395,33 @@ class Model(nn.Module):
         for i in range(features.shape[2]):
             mixed = mixed + features[:, :, i] * alpha[i].astype(mx.float32)
         return norm(mixed).astype(hidden.dtype)
+
+    def _layer_context(self, hidden, row, layer, entry):
+        context = hidden
+        if layer.self_attn.window and context.shape[1] > layer.self_attn.window:
+            skip = context.shape[1] - layer.self_attn.window
+            context = context[:, skip:]
+            entry.offset += skip
+        return self.mix(context, row, layer.dflare_norm)
+
+    def choose_block_ceiling(
+        self, context_length: int, requested_block_size: int
+    ) -> int:
+        return min(
+            int(self.config.block_size),
+            max(int(requested_block_size), min(8, int(self.config.block_size))),
+        )
+
+    def choose_next_block_size(
+        self,
+        requested_block_total: int,
+        remaining_budget: int,
+        *,
+        explicit: bool = False,
+    ) -> int:
+        return choose_inkling_block_size(
+            self, requested_block_total, remaining_budget, explicit=explicit
+        )
 
     def draft_batch_greedy(
         self, anchors, hidden, caches, block_size, sampler, token_dtype
@@ -343,7 +503,7 @@ class Model(nn.Module):
                 [
                     layer.self_attn(
                         normalized[row : row + 1],
-                        self.mix(h, i, layer.dflare_norm),
+                        self._layer_context(h, i, layer, caches[row][i]),
                         caches[row][i],
                     )
                     for row, h in enumerate(hidden)
@@ -351,16 +511,19 @@ class Model(nn.Module):
             )
             summed = x.astype(mx.float32) + residual.astype(mx.float32)
             normalized = layer.post_attention_layernorm(summed).astype(x.dtype)
-            gate = _rowwise_linear(layer.mlp.gate_proj, normalized).astype(mx.float32)
-            up = _rowwise_linear(layer.mlp.up_proj, normalized).astype(mx.float32)
-            x = _rowwise_linear(
-                layer.mlp.down_proj, (nn.silu(gate) * up).astype(x.dtype)
+            x = layer.mlp.down_proj(
+                _draft_swiglu(
+                    _rowwise_linear(layer.mlp.gate_proj, normalized),
+                    _rowwise_linear(layer.mlp.up_proj, normalized),
+                ).astype(x.dtype)
             )
             residual = summed.astype(x.dtype)
         x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(
             embed.dtype
         )[:, 1 : count + 1]
-        base = _rowwise_linear(self._target.lm_head, x).astype(x.dtype)
+        base = _rowwise_linear(self._target.lm_head, x)[
+            ..., : self.config.unpadded_vocab_size
+        ].astype(x.dtype)
         f_rnn = [self.mix(h[:, -1:], -1, self.markov_head.dflare_norm) for h in hidden]
         context = mx.concatenate(
             [
@@ -380,18 +543,43 @@ class Model(nn.Module):
                 for row in range(anchor.size)
             ]
             state = mx.concatenate([part[0] for part in parts])
-            logits = base[:, i] + mx.concatenate([part[1] for part in parts])
+            logits = (
+                base[:, i]
+                + mx.concatenate([part[1] for part in parts])[
+                    ..., : self.config.unpadded_vocab_size
+                ]
+            )
             cap = self.config.final_logit_softcapping
             if cap:
-                logits = (cap * mx.tanh(logits.astype(mx.float32) / cap)).astype(
-                    x.dtype
-                )
-            previous = sampler(logits[:, : self.config.unpadded_vocab_size]).reshape(-1)
+                logits = _softcap_bf16(logits, float(cap)).astype(x.dtype)
+            previous = sampler(logits).reshape(-1)
             tokens.append(previous[:, None])
         return mx.concatenate(tokens, axis=1).astype(token_dtype)
 
+    def draft_block_greedy(
+        self, last_bonus, hidden, cache, block_size, sampler, token_dtype=mx.int32
+    ):
+        return self._draft_block_impl(
+            last_bonus, hidden, cache, block_size, sampler, token_dtype, greedy=True
+        )
+
     def draft_block(
         self, last_bonus, hidden, cache, block_size, sampler, token_dtype=mx.int32
+    ):
+        return self._draft_block_impl(
+            last_bonus, hidden, cache, block_size, sampler, token_dtype, greedy=False
+        )
+
+    def _draft_block_impl(
+        self,
+        last_bonus,
+        hidden,
+        cache,
+        block_size,
+        sampler,
+        token_dtype=mx.int32,
+        *,
+        greedy=False,
     ):
         count = int(block_size) - 1
         if not 0 <= count < self.config.block_size:
@@ -414,28 +602,33 @@ class Model(nn.Module):
         x, residual = mx.concatenate([embed, masks], axis=1), None
         for i, (layer, entry) in enumerate(zip(self.layers, cache)):
             x, residual = layer(
-                x, residual, self.mix(hidden, i, layer.dflare_norm), entry
+                x, residual, self._layer_context(hidden, i, layer, entry), entry
             )
         x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(
             embed.dtype
         )[:, 1 : count + 1]
         # Draft logits are BF16, unlike the target's FP32 vocabulary projection.
-        base = self._target.lm_head(x).astype(x.dtype)
+        vocab = self.config.unpadded_vocab_size
+        base = self._target.lm_head(x)[..., :vocab].astype(x.dtype)
         f_rnn = self.mix(hidden[:, -1:], -1, self.markov_head.dflare_norm)
         context = self.markov_head.context(x, f_rnn)
         state = mx.zeros((anchor.size, self.config.markov_rank), x.dtype)
         previous, tokens = anchor, []
         record = getattr(self, "_draft_logits_log", None)
+        cap = self.config.final_logit_softcapping
+        if greedy and record is None:
+            for i in range(count):
+                state, previous = self.markov_head.step_greedy(
+                    state, previous, context[:, i], base[:, i], cap
+                )
+                tokens.append(previous[:, None])
+            return mx.concatenate(tokens, axis=1).astype(token_dtype)
         seen = []
         for i in range(count):
             state, bias = self.markov_head.step(state, previous, context[:, i])
-            logits = base[:, i] + bias
-            cap = self.config.final_logit_softcapping
+            logits = base[:, i] + bias[..., :vocab]
             if cap:
-                logits = (cap * mx.tanh(logits.astype(mx.float32) / cap)).astype(
-                    x.dtype
-                )
-            logits = logits[:, : self.config.unpadded_vocab_size]
+                logits = _softcap_bf16(logits, float(cap)).astype(x.dtype)
             if record is not None:
                 seen.append(logits)
             previous = sampler(logits).reshape(-1)

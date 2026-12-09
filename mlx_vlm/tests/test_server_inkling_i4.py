@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import contextmanager
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -120,7 +118,10 @@ def test_live_dspark_toggle_and_auto_routing(monkeypatch):
     }
 
     assert fake_gen._request_uses_drafter(server.GenerationArguments()) is True
-    assert fake_gen._request_uses_drafter(server.GenerationArguments(logprobs=True)) is False
+    assert (
+        fake_gen._request_uses_drafter(server.GenerationArguments(logprobs=True))
+        is False
+    )
     assert (
         fake_gen._request_uses_drafter(
             server.GenerationArguments(logit_bias={200008: -100.0})
@@ -141,7 +142,9 @@ def test_live_dspark_toggle_and_auto_routing(monkeypatch):
     assert client.get("/health").json()["dspark"]["active"] is False
 
     assert fake_gen._request_uses_drafter(server.GenerationArguments()) is False
-    assert fake_gen._request_uses_drafter(server.GenerationArguments(dspark=True)) is True
+    assert (
+        fake_gen._request_uses_drafter(server.GenerationArguments(dspark=True)) is True
+    )
 
 
 def test_inkling_reasoning_effort_and_anthropic_thinking_replay(monkeypatch):
@@ -345,7 +348,9 @@ def test_completions_endpoint_raw_ids_and_tb160_two_phase_parity(monkeypatch):
             max_t = args.max_tokens
             tokens = []
             for idx, tid in enumerate(seq[:max_t]):
-                fr = "stop" if tid in stops else ("length" if idx + 1 == max_t else None)
+                fr = (
+                    "stop" if tid in stops else ("length" if idx + 1 == max_t else None)
+                )
                 tokens.append(
                     server.StreamingToken(
                         text=vocab[tid],
@@ -353,12 +358,16 @@ def test_completions_endpoint_raw_ids_and_tb160_two_phase_parity(monkeypatch):
                         logprobs=-0.1 * (idx + 1),
                         finish_reason=fr,
                         top_logprobs=[(tid, -0.1 * (idx + 1)), (12, -1.5)],
-                        cached_tokens=len(prompt_token_ids) - 1 if len(self.calls) > 1 else 0,
+                        cached_tokens=(
+                            len(prompt_token_ids) - 1 if len(self.calls) > 1 else 0
+                        ),
                     )
                 )
                 if fr is not None:
                     break
-            return server.GenerationContext(uid=len(self.calls), prompt_tokens=len(prompt_token_ids)), iter(tokens)
+            return server.GenerationContext(
+                uid=len(self.calls), prompt_tokens=len(prompt_token_ids)
+            ), iter(tokens)
 
     mock_gen = _MockGen()
     monkeypatch.setattr(server.runtime, "response_generator", mock_gen)
@@ -459,7 +468,9 @@ def test_completions_endpoint_raw_ids_and_tb160_two_phase_parity(monkeypatch):
             if payload == "[DONE]":
                 break
             chunks.append(json.loads(payload))
-    streamed_ids = [tid for c in chunks for tid in (c["choices"][0].get("token_ids") or [])]
+    streamed_ids = [
+        tid for c in chunks for tid in (c["choices"][0].get("token_ids") or [])
+    ]
     assert streamed_ids == [10, 11, 200010]
     assert chunks[-1]["choices"][0]["stop_reason"] == 200010
 
