@@ -152,6 +152,7 @@ class VisionConfig(BaseModelConfig):
     text_hidden_size: int = 4608
     rope_theta: float = 10000.0
     out_hidden_size: int = 4608
+    skip_vision: bool = False
 
 
 @dataclass
