@@ -25,7 +25,7 @@ from .model_discovery import MODEL_PATHS_ENV
 from .runtime import runtime
 from .runtime_config import RuntimeConfig
 
-DEFAULT_SERVER_HOST = "0.0.0.0"
+DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 8080
 
 logger = logging.getLogger("mlx_vlm.server")
@@ -37,7 +37,7 @@ def main():
         "--host",
         type=str,
         default=DEFAULT_SERVER_HOST,
-        help="Host for the HTTP server (default:0.0.0.0)",
+        help="Host for the HTTP server (default: 127.0.0.1)",
     )
     parser.add_argument(
         "--port",
@@ -300,12 +300,55 @@ def main():
     )
     parser.add_argument(
         "--max-num-seqs",
+        "--streams",
+        dest="max_num_seqs",
         type=int,
         default=None,
         help=(
             "Maximum number of sequences decoded concurrently in the continuous "
             "batch. Requests beyond this wait in the queue (backpressure), bounding "
             "peak memory. Default: unbounded. Maps to MLX_VLM_MAX_NUM_SEQS."
+        ),
+    )
+    parser.add_argument(
+        "--sessions",
+        type=int,
+        default=None,
+        help=(
+            "Number of concurrent prefix-cache session checkpoints to retain "
+            "(sets MLX_VLM_MAX_SESSIONS and APC_CHECKPOINT_ENTRIES; enables APC "
+            "unless --no-apc is specified)."
+        ),
+    )
+    parser.add_argument(
+        "--cache-gb",
+        type=float,
+        default=None,
+        help=(
+            "Resident APC prefix-cache memory cap in GiB (sets APC_MEMORY_MAX_GB; "
+            "enables APC unless --no-apc is specified)."
+        ),
+    )
+    parser.add_argument(
+        "--apc",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable Automatic Prefix Caching (APC_ENABLED).",
+    )
+    parser.add_argument(
+        "--apc-disk",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable APC L2 disk offloading (APC_DISK_ENABLED).",
+    )
+    parser.add_argument(
+        "--dspark",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable or disable DSpark/MTP speculative drafting when supported "
+            "(sets MLX_VLM_DSPARK_ENABLED; --dspark defaults to self-speculation "
+            "using --model if --draft-model is omitted)."
         ),
     )
     parser.add_argument(
@@ -390,6 +433,12 @@ def main():
             parser.error(
                 "Distributed workers require a positive --max-num-seqs / MLX_VLM_MAX_NUM_SEQS"
             )
+    if args.max_num_seqs is not None and args.max_num_seqs < 1:
+        parser.error("--max-num-seqs / --streams must be >= 1")
+    if args.sessions is not None and args.sessions < 1:
+        parser.error("--sessions must be >= 1")
+    if args.cache_gb is not None and args.cache_gb < 0:
+        parser.error("--cache-gb must be >= 0")
     try:
         GenerationArguments(min_pixels=args.min_pixels, max_pixels=args.max_pixels)
     except ValueError as exc:
@@ -431,6 +480,29 @@ def main():
         os.environ["MLX_VLM_DRAFT_BLOCK_SIZE"] = str(args.draft_block_size)
     if args.max_num_seqs is not None:
         os.environ["MLX_VLM_MAX_NUM_SEQS"] = str(args.max_num_seqs)
+    if args.sessions is not None:
+        os.environ["MLX_VLM_MAX_SESSIONS"] = str(args.sessions)
+        os.environ["APC_CHECKPOINT_ENTRIES"] = str(max(4, args.sessions * 4))
+    if args.cache_gb is not None:
+        os.environ["APC_MEMORY_MAX_GB"] = str(args.cache_gb)
+    if args.apc is True:
+        os.environ["APC_ENABLED"] = "1"
+    elif args.apc is False:
+        os.environ["APC_ENABLED"] = "0"
+    elif args.sessions is not None or args.cache_gb is not None:
+        os.environ["APC_ENABLED"] = "1"
+    if args.apc_disk is True:
+        os.environ["APC_DISK_ENABLED"] = "1"
+    elif args.apc_disk is False:
+        os.environ["APC_DISK_ENABLED"] = "0"
+    if args.dspark is True:
+        os.environ["MLX_VLM_DSPARK_ENABLED"] = "1"
+        if not args.draft_model and not os.environ.get("MLX_VLM_DRAFT_MODEL"):
+            target_model = args.model or os.environ.get("MLX_VLM_PRELOAD_MODEL")
+            if target_model:
+                os.environ["MLX_VLM_DRAFT_MODEL"] = target_model
+    elif args.dspark is False:
+        os.environ["MLX_VLM_DSPARK_ENABLED"] = "0"
     if args.prefill_step_size:
         os.environ["PREFILL_STEP_SIZE"] = str(args.prefill_step_size)
     os.environ["MLX_VLM_LOG_PROGRESS_INTERVAL"] = str(args.log_progress_interval)

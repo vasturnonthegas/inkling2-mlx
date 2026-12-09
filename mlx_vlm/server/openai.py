@@ -14,7 +14,7 @@ from datetime import datetime
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import anyio
 import mlx.core as mx
@@ -37,11 +37,13 @@ from ..tools import (
 from ..tools.streaming import ToolCallDeltaState
 from ..utils import prepare_inputs
 from . import compaction, continuation
+from .anthropic import StopSequenceStreamState, _apply_stop_sequences
 from .cluster_types import GenerationProgress, PromptProgress
 from .generation import (
     GenerationMetrics,
     PromptTooLongError,
     _build_metrics_envelope,
+    _check_configured_context_budget,
     _count_prompt_tokens,
 )
 from .request_normalization import (
@@ -62,6 +64,7 @@ from .responses_state import (
     _store_response,
     finish_content_streams,
     make_response_stream_state,
+    make_tool_thinking_stream_state,
     parse_assistant_tool_calls,
     prompt_has_open_thinking,
     response_store,
@@ -78,6 +81,11 @@ from .schemas import (
     ChatStreamChoice,
     ChatStreamChunk,
     CompactRequest,
+    CompletionChoice,
+    CompletionLogprobs,
+    CompletionRequest,
+    CompletionResponse,
+    CompletionStreamChunk,
     ContentPartOutputText,
     GenerationTimings,
     ImageEditRequest,
@@ -114,6 +122,12 @@ _AUDIO_REFERENCE_SUFFIXES = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac", ".
 _MISSING_INPUT_DETAIL = (
     "Request must include at least one non-empty message content or media input."
 )
+
+
+def _maybe_clear_idle_cache():
+    if runtime.response_generator is None:
+        mx.clear_cache()
+        gc.collect()
 
 
 async def _with_keepalives(source):
@@ -359,6 +373,10 @@ def register_routes(app, deps):
     app.post("/chat/completions", response_model=None)(chat_completions_endpoint)
     app.post("/v1/chat/completions", response_model=None, include_in_schema=False)(
         chat_completions_endpoint
+    )
+    app.post("/completions", response_model=None)(completions_endpoint)
+    app.post("/v1/completions", response_model=None, include_in_schema=False)(
+        completions_endpoint
     )
     app.post("/images/generations", response_model=ImageGenerationResponse)(
         images_generations_endpoint
@@ -1328,7 +1346,8 @@ async def responses_endpoint(request: Request):
                     output_indices = {}
                     pending_whitespace = {}
                     tool_delta_state = ToolCallDeltaState(tool_module, chat_tools)
-                    tool_thinking_state = ThinkingStreamState(
+                    tool_thinking_state = make_tool_thinking_stream_state(
+                        processor,
                         starts_in_thinking,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
@@ -1890,8 +1909,7 @@ async def responses_endpoint(request: Request):
                     metrics.record_result(result)
                     finish_reason = getattr(result, "finish_reason", None) or "stop"
 
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
 
                 output_items, content, reasoning, output_finish_reason = (
                     _response_output_items_from_text(
@@ -1993,8 +2011,7 @@ async def responses_endpoint(request: Request):
                     stream=False,
                     error=str(e),
                 )
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
                 raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
                 runtime.metrics.record_failure(
@@ -2004,16 +2021,14 @@ async def responses_endpoint(request: Request):
                     error=str(e),
                 )
                 logger.exception("Responses generation failed: %s", e)
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
                 raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:
         raise http_exc
     except Exception as e:
         logger.exception("Unexpected error in /responses endpoint: %s", e)
-        mx.clear_cache()
-        gc.collect()
+        _maybe_clear_idle_cache()
         raise HTTPException(
             status_code=500, detail=f"An unexpected error occurred: {e}"
         )
@@ -2246,7 +2261,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     tool_delta_state = ToolCallDeltaState(tool_module, tools)
                     # Response templates consume structured tool regions. Split
                     # reasoning separately so the tool parser still sees their markup.
-                    tool_thinking_state = ThinkingStreamState(
+                    tool_thinking_state = make_tool_thinking_stream_state(
+                        processor,
                         prompt_has_open_thinking(
                             formatted_prompt,
                             gen_args.enable_thinking,
@@ -2773,8 +2789,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     metrics.record_result(gen_result)
                     finish_reason = getattr(gen_result, "finish_reason", None) or "stop"
 
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
 
                 reasoning, content = _split_thinking(
                     full_text,
@@ -2922,8 +2937,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     stream=False,
                     error=str(e),
                 )
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
                 raise HTTPException(status_code=400, detail=str(e))
             except Exception as e:
                 runtime.metrics.record_failure(
@@ -2933,8 +2947,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                     error=str(e),
                 )
                 logger.exception("Chat completion generation failed: %s", e)
-                mx.clear_cache()
-                gc.collect()
+                _maybe_clear_idle_cache()
                 raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
 
     except HTTPException as http_exc:
@@ -2943,8 +2956,679 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
     except Exception as e:
         # Catch unexpected errors
         logger.exception("Unexpected error in /chat/completions endpoint: %s", e)
-        mx.clear_cache()
-        gc.collect()
+        _maybe_clear_idle_cache()
         raise HTTPException(
             status_code=500, detail=f"An unexpected error occurred: {e}"
         )
+
+
+def _is_int_token(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _encode_prompt_text(tokenizer, text: str, add_special_tokens: Optional[bool]) -> List[int]:
+    if runtime.response_generator is not None:
+        return runtime.response_generator.tokenize_prompt(
+            text, add_special_tokens=add_special_tokens
+        )
+    eff_add = True if add_special_tokens is None else bool(add_special_tokens)
+    encoded = tokenizer.encode(text, add_special_tokens=eff_add)
+    if hasattr(encoded, "tolist"):
+        encoded = encoded.tolist()
+    return [int(tok) for tok in encoded]
+
+
+def _normalize_completion_prompts(
+    request: CompletionRequest, tokenizer
+) -> List[List[int]]:
+    raw = (
+        request.prompt_token_ids
+        if request.prompt is None and request.prompt_token_ids is not None
+        else request.prompt
+    )
+    if raw is None:
+        raise HTTPException(status_code=400, detail="prompt is required")
+    if isinstance(raw, str):
+        ids = _encode_prompt_text(tokenizer, raw, request.add_special_tokens)
+        if not ids and getattr(tokenizer, "bos_token_id", None) is not None:
+            ids = [int(tokenizer.bos_token_id)]
+        if not ids:
+            raise HTTPException(
+                status_code=400, detail="prompt must not tokenize to an empty sequence"
+            )
+        return [ids]
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(status_code=400, detail="prompt must not be empty")
+    if all(_is_int_token(item) for item in raw):
+        return [[int(item) for item in raw]]
+    prompts: List[List[int]] = []
+    if all(isinstance(item, str) for item in raw):
+        for item in raw:
+            ids = _encode_prompt_text(tokenizer, item, request.add_special_tokens)
+            if not ids and getattr(tokenizer, "bos_token_id", None) is not None:
+                ids = [int(tokenizer.bos_token_id)]
+            if not ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="each prompt must tokenize to at least one token",
+                )
+            prompts.append(ids)
+        return prompts
+    if all(
+        isinstance(item, list) and len(item) > 0 and all(_is_int_token(tok) for tok in item)
+        for item in raw
+    ):
+        return [[int(tok) for tok in item] for item in raw]
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "prompt must be a string, non-empty list of token IDs, list of strings, "
+            "or list of non-empty token ID lists"
+        ),
+    )
+
+
+def _decode_completion_token_str(tokenizer, token_id: int) -> str:
+    try:
+        decoded = tokenizer.decode([int(token_id)], skip_special_tokens=False)
+        if decoded:
+            return decoded
+    except Exception:
+        pass
+    if hasattr(tokenizer, "convert_ids_to_tokens"):
+        try:
+            converted = tokenizer.convert_ids_to_tokens([int(token_id)])
+            if isinstance(converted, list) and converted and converted[0] is not None:
+                return str(converted[0])
+        except Exception:
+            pass
+    return f"<tok_{int(token_id)}>"
+
+
+def _decode_completion_tokens(
+    tokenizer, token_ids: List[int], *, skip_special_tokens: bool
+) -> str:
+    if not token_ids:
+        return ""
+    try:
+        return tokenizer.decode(token_ids, skip_special_tokens=skip_special_tokens)
+    except TypeError:
+        return tokenizer.decode(token_ids)
+
+
+def _build_completion_logprobs(
+    tokenizer,
+    emitted: List[Tuple[int, float, Optional[List[Tuple[int, float]]]]],
+    *,
+    top_k_lp: int,
+    prompt_ids: Optional[List[int]] = None,
+    echo: bool = False,
+) -> CompletionLogprobs:
+    tokens: List[str] = []
+    token_logprobs: List[Optional[float]] = []
+    top_logprobs_list: Optional[List[Optional[Dict[str, float]]]] = (
+        [] if top_k_lp > 0 else None
+    )
+    text_offset: List[int] = []
+    offset = 0
+
+    if echo and prompt_ids:
+        for pid in prompt_ids:
+            tok_str = _decode_completion_token_str(tokenizer, pid)
+            tokens.append(tok_str)
+            token_logprobs.append(None)
+            if top_logprobs_list is not None:
+                top_logprobs_list.append(None)
+            text_offset.append(offset)
+            offset += len(tok_str)
+
+    for tid, lp, cand_top in emitted:
+        tok_str = _decode_completion_token_str(tokenizer, tid)
+        tokens.append(tok_str)
+        token_logprobs.append(float(lp))
+        text_offset.append(offset)
+        offset += len(tok_str)
+        if top_logprobs_list is not None:
+            entry: Dict[str, float] = {}
+            if cand_top:
+                for cand_id, cand_lp in cand_top[:top_k_lp]:
+                    entry[_decode_completion_token_str(tokenizer, cand_id)] = float(
+                        cand_lp
+                    )
+            if tok_str not in entry and len(entry) < top_k_lp:
+                entry[tok_str] = float(lp)
+            elif tok_str not in entry and entry:
+                entry[tok_str] = float(lp)
+            top_logprobs_list.append(entry or {tok_str: float(lp)})
+
+    return CompletionLogprobs(
+        tokens=tokens,
+        token_logprobs=token_logprobs,
+        top_logprobs=top_logprobs_list,
+        text_offset=text_offset,
+    )
+
+
+def _choice_gen_args(base_args, sample_idx: int):
+    args_dict = {
+        k: getattr(base_args, k)
+        for k in base_args.__dataclass_fields__
+    }
+    args_dict["enable_thinking"] = False
+    args_dict["thinking_budget"] = None
+    if args_dict.get("seed") is not None and sample_idx > 0:
+        args_dict["seed"] = int(args_dict["seed"]) + sample_idx
+    return type(base_args)(**args_dict)
+
+
+def _finalize_completion_choice(
+    *,
+    index: int,
+    prompt_ids: List[int],
+    emitted: List[Tuple[int, float, Optional[List[Tuple[int, float]]], Optional[str]]],
+    finish_reason: Optional[str],
+    tokenizer,
+    stop_tokens_set: set,
+    stop_sequences: List[str],
+    request: CompletionRequest,
+    want_logprobs: bool,
+    top_k_lp: int,
+) -> CompletionChoice:
+    raw_token_finish = finish_reason or (emitted[-1][3] if emitted else None) or "stop"
+    kept: List[Tuple[int, float, Optional[List[Tuple[int, float]]], Optional[str]]] = (
+        list(emitted)
+    )
+    stop_reason: Optional[Union[int, str]] = None
+    final_finish_reason = raw_token_finish
+
+    if stop_sequences and kept:
+        full_decoded = _decode_completion_tokens(
+            tokenizer,
+            [row[0] for row in kept],
+            skip_special_tokens=request.skip_special_tokens,
+        )
+        cut_text, matched_stop = _apply_stop_sequences(full_decoded, stop_sequences)
+    else:
+        cut_text, matched_stop = None, None
+
+    if matched_stop is not None:
+        final_finish_reason = "stop"
+        stop_reason = matched_stop
+        target_text = (
+            cut_text + matched_stop if request.include_stop_str_in_output else cut_text
+        )
+        trimmed: List[
+            Tuple[int, float, Optional[List[Tuple[int, float]]], Optional[str]]
+        ] = []
+        prefix_ids: List[int] = []
+        for row in kept:
+            candidate_ids = prefix_ids + [row[0]]
+            decoded_prefix = _decode_completion_tokens(
+                tokenizer,
+                candidate_ids,
+                skip_special_tokens=request.skip_special_tokens,
+            )
+            trimmed.append(row)
+            prefix_ids = candidate_ids
+            if len(decoded_prefix) >= len(target_text):
+                break
+        kept = trimmed
+        gen_text = target_text
+    else:
+        if raw_token_finish == "stop" and kept:
+            terminal_tok = kept[-1][0]
+            if (
+                request.stop_token_ids and terminal_tok in request.stop_token_ids
+            ) or terminal_tok in stop_tokens_set:
+                stop_reason = terminal_tok
+            text_ids = (
+                [row[0] for row in emitted]
+                if request.include_stop_str_in_output
+                else [row[0] for row in emitted[:-1]]
+            )
+            if not request.include_stop_token_in_output:
+                kept = kept[:-1]
+        else:
+            text_ids = [row[0] for row in kept]
+        gen_text = _decode_completion_tokens(
+            tokenizer,
+            text_ids,
+            skip_special_tokens=request.skip_special_tokens,
+        )
+
+    prompt_prefix = (
+        _decode_completion_tokens(
+            tokenizer, prompt_ids, skip_special_tokens=request.skip_special_tokens
+        )
+        if request.echo
+        else ""
+    )
+    final_text = prompt_prefix + gen_text
+    kept_triples = [(row[0], row[1], row[2]) for row in kept]
+    choice_logprobs = (
+        _build_completion_logprobs(
+            tokenizer,
+            kept_triples,
+            top_k_lp=top_k_lp,
+            prompt_ids=prompt_ids,
+            echo=request.echo,
+        )
+        if want_logprobs
+        else None
+    )
+    out_token_ids = (
+        list(prompt_ids) + [row[0] for row in kept]
+        if request.echo
+        else [row[0] for row in kept]
+    )
+    return CompletionChoice(
+        index=index,
+        text=final_text,
+        logprobs=choice_logprobs,
+        finish_reason=final_finish_reason,
+        stop_reason=stop_reason,
+        token_ids=out_token_ids,
+        prompt_token_ids=list(prompt_ids),
+    )
+
+
+async def completions_endpoint(request: CompletionRequest, http_request: Request):
+    """OpenAI & vLLM-compatible /v1/completions endpoint supporting raw token IDs."""
+    request_start = time.perf_counter()
+    model_path = request.model
+    tenant_id = _read_tenant_id(http_request)
+    stop_sequences = (
+        [request.stop]
+        if isinstance(request.stop, str)
+        else [s for s in (request.stop or []) if s]
+    )
+    want_logprobs = (
+        request.logprobs is not None and request.logprobs is not False
+    )
+    top_k_lp = (
+        (1 if request.logprobs is True else int(request.logprobs))
+        if want_logprobs
+        else 0
+    )
+
+    try:
+        model, processor, config = await asyncio.to_thread(get_cached_model, model_path)
+        tokenizer = (
+            processor.tokenizer if hasattr(processor, "tokenizer") else processor
+        )
+        if runtime.response_generator is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Completions endpoint requires an initialized text-generation ResponseGenerator.",
+            )
+
+        prompt_id_batches = await asyncio.to_thread(
+            _normalize_completion_prompts, request, tokenizer
+        )
+        base_gen_args = _build_gen_args(request, processor=processor, tenant_id=tenant_id)
+        base_gen_args.logprobs = want_logprobs
+        base_gen_args.enable_thinking = False
+        base_gen_args.thinking_budget = None
+        stop_tokens_set = set(getattr(runtime.response_generator, "stop_tokens", set()))
+        if request.stop_token_ids:
+            stop_tokens_set.update(int(t) for t in request.stop_token_ids)
+
+        expanded: List[Tuple[int, List[int], Any]] = []
+        for p_idx, prompt_ids in enumerate(prompt_id_batches):
+            _check_configured_context_budget(len(prompt_ids), base_gen_args.max_tokens)
+            for s_idx in range(request.n):
+                expanded.append(
+                    (
+                        p_idx * request.n + s_idx,
+                        prompt_ids,
+                        _choice_gen_args(base_gen_args, s_idx),
+                    )
+                )
+
+        completion_id = f"cmpl-{uuid.uuid4()}"
+        created = int(time.time())
+
+        if request.stream:
+            runtime.metrics.begin_request(
+                endpoint="/v1/completions", model=model_path, stream=True
+            )
+
+            async def _stream_generator():
+                loop = asyncio.get_running_loop()
+                event_queue: asyncio.Queue = asyncio.Queue()
+                active_iters: List[Any] = []
+                choice_states = {
+                    idx: {
+                        "prompt_ids": list(prompt_ids),
+                        "stop_state": StopSequenceStreamState(stop_sequences),
+                        "echo_sent": False,
+                        "offset": 0,
+                        "metrics": GenerationMetrics(),
+                        "tokens": 0,
+                        "prompt_tokens": len(prompt_ids),
+                    }
+                    for idx, prompt_ids, _ in expanded
+                }
+                metrics_finalized = False
+
+                def _produce_choice(c_idx: int, p_ids: List[int], c_args):
+                    token_iter = None
+                    try:
+                        ctx, token_iter = runtime.response_generator.generate_from_ids(
+                            p_ids, args=c_args
+                        )
+                        active_iters.append(token_iter)
+                        loop.call_soon_threadsafe(
+                            event_queue.put_nowait, ("ctx", c_idx, ctx)
+                        )
+                        for tok in token_iter:
+                            loop.call_soon_threadsafe(
+                                event_queue.put_nowait, ("tok", c_idx, tok)
+                            )
+                            if tok.finish_reason:
+                                break
+                    except Exception as exc:
+                        loop.call_soon_threadsafe(
+                            event_queue.put_nowait, ("err", c_idx, exc)
+                        )
+                    finally:
+                        if token_iter is not None:
+                            try:
+                                token_iter.close()
+                            except Exception:
+                                pass
+                        loop.call_soon_threadsafe(
+                            event_queue.put_nowait, ("done", c_idx, None)
+                        )
+
+                worker_tasks = [
+                    asyncio.create_task(
+                        asyncio.to_thread(_produce_choice, c_idx, p_ids, c_args)
+                    )
+                    for c_idx, p_ids, c_args in expanded
+                ]
+                remaining = len(expanded)
+                stopped_choices = set()
+                try:
+                    while remaining > 0:
+                        if await http_request.is_disconnected():
+                            break
+                        kind, c_idx, payload = await event_queue.get()
+                        state = choice_states[c_idx]
+                        if kind == "ctx":
+                            state["prompt_tokens"] = getattr(
+                                payload, "prompt_tokens", state["prompt_tokens"]
+                            )
+                            continue
+                        if kind == "err":
+                            raise payload
+                        if kind == "done":
+                            remaining -= 1
+                            continue
+                        if c_idx in stopped_choices:
+                            continue
+
+                        tok = payload
+                        if getattr(tok, "token_count", 1) <= 0 and not tok.finish_reason:
+                            continue
+                        state["metrics"].record_chunk(tok)
+                        t_count = getattr(tok, "token_count", 1)
+                        state["tokens"] += t_count
+
+                        chunk_text = ""
+                        if request.echo and not state["echo_sent"]:
+                            chunk_text += _decode_completion_tokens(
+                                tokenizer,
+                                state["prompt_ids"],
+                                skip_special_tokens=request.skip_special_tokens,
+                            )
+                            state["echo_sent"] = True
+
+                        tid = int(tok.token)
+                        fr = tok.finish_reason
+                        stop_reason = None
+                        is_token_stop = fr == "stop" and t_count > 0
+                        include_tok = (
+                            t_count > 0
+                            and (not is_token_stop or request.include_stop_token_in_output)
+                        )
+
+                        if t_count > 0:
+                            tok_piece = (
+                                _decode_completion_tokens(
+                                    tokenizer,
+                                    [tid],
+                                    skip_special_tokens=request.skip_special_tokens,
+                                )
+                                if (
+                                    not is_token_stop
+                                    or request.include_stop_str_in_output
+                                )
+                                else ""
+                            )
+                            if stop_sequences:
+                                fed = state["stop_state"].feed(
+                                    tok_piece, last=bool(fr)
+                                )
+                                if state["stop_state"].matched is not None:
+                                    chunk_text += fed or ""
+                                    if request.include_stop_str_in_output:
+                                        chunk_text += state["stop_state"].matched
+                                    fr = "stop"
+                                    stop_reason = state["stop_state"].matched
+                                    stopped_choices.add(c_idx)
+                                else:
+                                    chunk_text += fed or ""
+                            else:
+                                chunk_text += tok_piece
+                                if is_token_stop and (
+                                    (
+                                        request.stop_token_ids
+                                        and tid in request.stop_token_ids
+                                    )
+                                    or tid in stop_tokens_set
+                                ):
+                                    stop_reason = tid
+                        elif stop_sequences and fr:
+                            fed = state["stop_state"].feed("", last=True)
+                            if fed:
+                                chunk_text += fed
+
+                        chunk_lp = None
+                        if want_logprobs and include_tok:
+                            chunk_lp = _build_completion_logprobs(
+                                tokenizer,
+                                [(tid, tok.logprobs, tok.top_logprobs)],
+                                top_k_lp=top_k_lp,
+                            )
+                            chunk_lp.text_offset = [state["offset"]]
+                            state["offset"] += len(chunk_lp.tokens[0])
+
+                        chunk = CompletionStreamChunk(
+                            id=completion_id,
+                            created=created,
+                            model=model_path,
+                            choices=[
+                                CompletionChoice(
+                                    index=c_idx,
+                                    text=chunk_text,
+                                    logprobs=chunk_lp,
+                                    finish_reason=fr,
+                                    stop_reason=stop_reason,
+                                    token_ids=[tid] if include_tok else ([] if t_count > 0 else None),
+                                )
+                            ],
+                        )
+                        yield f"data: {chunk.model_dump_json()}\n\n"
+
+                    yield "data: [DONE]\n\n"
+                    total_pt = sum(s["prompt_tokens"] for s in choice_states.values())
+                    total_gt = sum(s["tokens"] for s in choice_states.values())
+                    first_metrics = choice_states[0]["metrics"]
+                    first_metrics.cached_tokens = max(
+                        s["metrics"].cached_tokens for s in choice_states.values()
+                    )
+                    envelope = _build_metrics_envelope(
+                        endpoint="/v1/completions",
+                        model=model_path,
+                        stream=True,
+                        backend="continuous_batching",
+                        prompt_tokens=total_pt,
+                        completion_tokens=total_gt,
+                        generated_tokens=total_gt,
+                        request_elapsed_s=time.perf_counter() - request_start,
+                        request_started_s=request_start,
+                        token_times=first_metrics.token_times,
+                        prompt_tps=first_metrics.prompt_tps,
+                        generation_tps=first_metrics.generation_tps,
+                        peak_memory_gb=first_metrics.peak_memory or None,
+                        finish_reason="stop",
+                    )
+                    runtime.metrics.record_success(envelope)
+                    metrics_finalized = True
+                finally:
+                    for token_iter in active_iters:
+                        with suppress(Exception):
+                            token_iter.close()
+                    for task in worker_tasks:
+                        if not task.done():
+                            task.cancel()
+                        with suppress(BaseException):
+                            await task
+                    if not metrics_finalized:
+                        runtime.metrics.record_failure(
+                            endpoint="/v1/completions",
+                            model=model_path,
+                            stream=True,
+                            error="stream_closed_before_completion",
+                        )
+                    _maybe_clear_idle_cache()
+
+            return StreamingResponse(
+                _with_keepalives(_stream_generator()),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
+        runtime.metrics.begin_request(
+            endpoint="/v1/completions", model=model_path, stream=False
+        )
+
+        def _run_choice_sync(c_idx: int, prompt_ids: List[int], c_args):
+            metrics = GenerationMetrics()
+            emitted: List[
+                Tuple[int, float, Optional[List[Tuple[int, float]]], Optional[str]]
+            ] = []
+            ctx, token_iter = runtime.response_generator.generate_from_ids(
+                prompt_ids, args=c_args
+            )
+            pt = ctx.prompt_tokens
+            fr = None
+            try:
+                for tok in token_iter:
+                    metrics.record_chunk(tok)
+                    if getattr(tok, "token_count", 1) > 0:
+                        emitted.append(
+                            (int(tok.token), float(tok.logprobs), tok.top_logprobs, tok.finish_reason)
+                        )
+                    if tok.finish_reason:
+                        fr = tok.finish_reason
+                        break
+            finally:
+                with suppress(Exception):
+                    token_iter.close()
+            choice = _finalize_completion_choice(
+                index=c_idx,
+                prompt_ids=prompt_ids,
+                emitted=emitted,
+                finish_reason=fr,
+                tokenizer=tokenizer,
+                stop_tokens_set=stop_tokens_set,
+                stop_sequences=stop_sequences,
+                request=request,
+                want_logprobs=want_logprobs,
+                top_k_lp=top_k_lp,
+            )
+            return pt, len(emitted), metrics, choice
+
+        try:
+            results = await asyncio.gather(
+                *[
+                    asyncio.to_thread(_run_choice_sync, c_idx, prompt_ids, c_args)
+                    for c_idx, prompt_ids, c_args in expanded
+                ]
+            )
+        except PromptTooLongError as exc:
+            runtime.metrics.record_failure(
+                endpoint="/v1/completions",
+                model=model_path,
+                stream=False,
+                error=str(exc),
+            )
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            runtime.metrics.record_failure(
+                endpoint="/v1/completions",
+                model=model_path,
+                stream=False,
+                error=str(exc),
+            )
+            logger.exception("Completion generation failed: %s", exc)
+            raise HTTPException(status_code=500, detail=f"Generation failed: {exc}") from exc
+
+        total_prompt_tokens = sum(r[0] for r in results)
+        total_completion_tokens = sum(r[1] for r in results)
+        agg_metrics = GenerationMetrics()
+        agg_metrics.cached_tokens = sum(r[2].cached_tokens for r in results)
+        agg_metrics.peak_memory = max((r[2].peak_memory for r in results), default=0.0)
+        agg_metrics.prompt_tps = results[0][2].prompt_tps if results else 0.0
+        agg_metrics.generation_tps = results[0][2].generation_tps if results else 0.0
+        agg_metrics.token_times = [t for r in results for t in r[2].token_times]
+        choices = [r[3] for r in results]
+        choices.sort(key=lambda c: c.index)
+
+        envelope = _build_metrics_envelope(
+            endpoint="/v1/completions",
+            model=model_path,
+            stream=False,
+            backend="continuous_batching",
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_completion_tokens,
+            generated_tokens=total_completion_tokens,
+            request_elapsed_s=time.perf_counter() - request_start,
+            request_started_s=request_start,
+            token_times=agg_metrics.token_times,
+            prompt_tps=agg_metrics.prompt_tps,
+            generation_tps=agg_metrics.generation_tps,
+            peak_memory_gb=agg_metrics.peak_memory or None,
+            finish_reason=choices[0].finish_reason if choices else "stop",
+        )
+        runtime.metrics.record_success(envelope)
+        _maybe_clear_idle_cache()
+        return CompletionResponse(
+            id=completion_id,
+            created=created,
+            model=model_path,
+            choices=choices,
+            usage=UsageStats.from_metrics(
+                agg_metrics, total_prompt_tokens, total_completion_tokens
+            ),
+            timings=GenerationTimings.from_metrics(
+                agg_metrics, total_prompt_tokens, total_completion_tokens
+            ),
+        )
+
+    except HTTPException:
+        raise
+    except PromptTooLongError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error in /v1/completions endpoint: %s", exc)
+        _maybe_clear_idle_cache()
+        raise HTTPException(
+            status_code=500, detail=f"An unexpected error occurred: {exc}"
+        ) from exc

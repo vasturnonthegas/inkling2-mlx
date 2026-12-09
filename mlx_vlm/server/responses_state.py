@@ -61,6 +61,8 @@ class ThinkingStreamState:
         enable_thinking: bool = False,
         thinking_start_token: Optional[str] = None,
         thinking_end_token: Optional[str] = None,
+        *,
+        allow_repeated_thinking: bool = False,
     ):
         self.open_close_markers = self._build_open_close_markers(
             thinking_start_token, thinking_end_token
@@ -69,6 +71,9 @@ class ThinkingStreamState:
         self.close_markers = tuple(marker for _, marker in self.open_close_markers)
         self.in_thinking = bool(enable_thinking)
         self.thinking_done = False
+        self.allow_repeated_thinking = bool(allow_repeated_thinking)
+        self._has_reasoning = False
+        self._needs_reasoning_sep = False
         # Newlines right after the close marker are dropped, even when they
         # arrive in later chunks than the marker itself.
         self.strip_leading_newlines = False
@@ -80,6 +85,15 @@ class ThinkingStreamState:
         content = []
         thinking_closed = False
 
+        def append_reasoning(chunk: str) -> None:
+            if not chunk:
+                return
+            if self._needs_reasoning_sep:
+                reasoning.append("\n\n")
+                self._needs_reasoning_sep = False
+            reasoning.append(chunk)
+            self._has_reasoning = True
+
         while self.buffer:
             if self.in_thinking:
                 idx, marker = self._find_first(self.buffer, self.close_markers)
@@ -89,26 +103,29 @@ class ThinkingStreamState:
                     )
                     emit = self._strip_open_marker(emit)
                     if emit:
-                        reasoning.append(emit)
+                        append_reasoning(emit)
                     break
 
                 before = self._strip_open_marker(self.buffer[:idx])
                 if before:
-                    reasoning.append(before)
+                    append_reasoning(before)
 
                 self.buffer = self.buffer[idx + len(marker) :]
                 self.in_thinking = False
                 self.thinking_done = True
+                if self.allow_repeated_thinking and self._has_reasoning:
+                    self._needs_reasoning_sep = True
                 self.strip_leading_newlines = True
                 thinking_closed = True
                 continue
 
-            if self.thinking_done:
-                if self.strip_leading_newlines:
-                    self.buffer = self.buffer.lstrip("\n")
-                    if not self.buffer:
-                        break
-                    self.strip_leading_newlines = False
+            if self.strip_leading_newlines:
+                self.buffer = self.buffer.lstrip("\n")
+                if not self.buffer:
+                    break
+                self.strip_leading_newlines = False
+
+            if self.thinking_done and not self.allow_repeated_thinking:
                 emit, self.buffer = self._split_partial(self.buffer, _CONTENT_MARKERS)
                 emit = _strip_content_markers(emit)
                 if emit:
@@ -117,7 +134,9 @@ class ThinkingStreamState:
 
             idx, marker = self._find_first(self.buffer, self.open_markers)
             if idx < 0:
-                emit, self.buffer = self._split_partial(self.buffer, self.open_markers)
+                emit, self.buffer = self._split_partial(
+                    self.buffer, self.open_markers + _CONTENT_MARKERS
+                )
                 emit = _strip_content_markers(emit)
                 if emit:
                     content.append(emit)
@@ -134,7 +153,7 @@ class ThinkingStreamState:
         if last and self.buffer:
             held, self.buffer = self.buffer, ""
             if self.in_thinking:
-                reasoning.append(self._strip_open_marker(held))
+                append_reasoning(self._strip_open_marker(held))
             else:
                 content.append(_strip_content_markers(held))
 
@@ -232,9 +251,10 @@ class ResponseTemplateStreamState:
 class InklingThinkingStreamState(ThinkingStreamState):
     """ThinkingStreamState for raw Inkling output (message channels rewritten first)."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, keep_tool_calls: bool = False, **kwargs):
+        kwargs.setdefault("allow_repeated_thinking", True)
         super().__init__(*args, **kwargs)
-        self._inkling = InklingChannelRewriter(keep_tool_calls=False)
+        self._inkling = InklingChannelRewriter(keep_tool_calls=keep_tool_calls)
 
     def feed(self, text: str, last: bool = False) -> ThinkingStreamDelta:
         return super().feed(self._inkling.feed(text, final=last), last=last)
@@ -284,6 +304,28 @@ def make_response_stream_state(
             enable_thinking,
             thinking_start_token,
             thinking_end_token,
+        )
+    return ThinkingStreamState(
+        enable_thinking,
+        thinking_start_token,
+        thinking_end_token,
+    )
+
+
+def make_tool_thinking_stream_state(
+    processor,
+    enable_thinking: bool = False,
+    thinking_start_token: Optional[str] = None,
+    thinking_end_token: Optional[str] = None,
+):
+    """Stream state that removes thinking spans while preserving raw tool-call channels."""
+    base = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    if base is not None and is_inkling_tokenizer(base):
+        return InklingThinkingStreamState(
+            enable_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            keep_tool_calls=True,
         )
     return ThinkingStreamState(
         enable_thinking,
@@ -540,7 +582,15 @@ def _split_thinking(
             )
 
     if has_inkling_markers(text):
-        text = InklingChannelRewriter().feed(text, final=True)
+        delta = InklingThinkingStreamState(
+            starts_in_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            keep_tool_calls=False,
+        ).feed(text, last=True)
+        reasoning = (delta.reasoning or "").strip() or None
+        content = _strip_content_markers(delta.content or "").strip()
+        return reasoning, content
 
     for start_marker, end_marker in ThinkingStreamState._build_open_close_markers(
         thinking_start_token, thinking_end_token
@@ -585,14 +635,24 @@ def parse_assistant_tool_calls(
     the delimiter state instead. Examples inside reasoning are never tool calls.
     """
     if has_inkling_markers(text):
-        text = InklingChannelRewriter().feed(text, final=True)
-    content = (
-        ThinkingStreamState(
-            starts_in_thinking, thinking_start_token, thinking_end_token
+        content = (
+            InklingThinkingStreamState(
+                starts_in_thinking,
+                thinking_start_token,
+                thinking_end_token,
+                keep_tool_calls=True,
+            )
+            .feed(text, last=True)
+            .content
         )
-        .feed(text, last=True)
-        .content
-    )
+    else:
+        content = (
+            ThinkingStreamState(
+                starts_in_thinking, thinking_start_token, thinking_end_token
+            )
+            .feed(text, last=True)
+            .content
+        )
     return process_tool_calls(content or "", tool_module, tools)
 
 

@@ -49,6 +49,8 @@ from .generation import (
     get_kv_group_size,
     get_kv_quant_scheme,
     get_kv_split_schemes,
+    get_max_num_seqs,
+    get_max_sessions,
     get_quantized_kv_bits,
     get_quantized_kv_split_bits,
     get_quantized_kv_start,
@@ -65,7 +67,7 @@ from .responses_state import _split_thinking as _split_thinking_text
 from .runtime import ModelCacheRegistry, runtime
 from .schemas import ChatLogprobContent, ModelsResponse, TopLogprob
 
-DEFAULT_SERVER_HOST = "0.0.0.0"
+DEFAULT_SERVER_HOST = "127.0.0.1"
 DEFAULT_SERVER_PORT = 8080
 SERVER_API_KEY_ENV = "MLX_VLM_SERVER_API_KEY"
 
@@ -216,6 +218,26 @@ def _server_runtime_snapshot() -> dict:
         "preload_failures": dict(runtime.preload_failures),
         "preload_in_progress": runtime.preload_in_progress,
         "model_load_progress": runtime.model_load_progress,
+        "max_num_seqs": get_max_num_seqs(),
+        "max_sessions": (
+            get_max_sessions()
+            if get_max_sessions() is not None
+            else (
+                getattr(runtime.apc_manager, "_exact_cache_max", None)
+                if runtime.apc_manager is not None
+                else None
+            )
+        ),
+        "dspark": {
+            "enabled": bool(runtime.config.dspark_enabled),
+            "active": bool(
+                runtime.config.dspark_enabled
+                and getattr(runtime.response_generator, "draft_model", None) is not None
+            ),
+            "draft_kind": getattr(runtime.response_generator, "draft_kind", None),
+            "configured_draft_model": runtime.config.draft_model
+            or os.environ.get("MLX_VLM_DRAFT_MODEL"),
+        },
         "apc": (
             {"enabled": False}
             if runtime.apc_manager is None
@@ -1507,6 +1529,9 @@ async def health_check(request: Request):
         "effective_context_limit": runtime["effective_context_limit"],
         "loaded_tool_parser": runtime["loaded_tool_parser"],
         "continuous_batching_enabled": runtime["continuous_batching_enabled"],
+        "max_num_seqs": runtime["max_num_seqs"],
+        "max_sessions": runtime["max_sessions"],
+        "dspark": runtime["dspark"],
         "apc_enabled": runtime["apc"]["enabled"],
     }
     from .runtime import runtime as server_runtime

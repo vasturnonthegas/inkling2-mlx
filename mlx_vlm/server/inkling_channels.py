@@ -17,9 +17,22 @@ from __future__ import annotations
 MESSAGE = "<|message_model|>"
 THINKING = "<|content_thinking|>"
 TEXT = "<|content_text|>"
+INVOKE_JSON = "<|content_invoke_tool_json|>"
+INVOKE_TEXT = "<|content_invoke_tool_text|>"
+TOOL_ERROR = "<|content_tool_error|>"
 END = "<|end_message|>"
 END_SAMPLING = "<|content_model_end_sampling|>"
-_MARKERS = (MESSAGE, THINKING, TEXT, END, END_SAMPLING)
+_MARKERS = (
+    MESSAGE,
+    THINKING,
+    TEXT,
+    INVOKE_JSON,
+    INVOKE_TEXT,
+    TOOL_ERROR,
+    END,
+    END_SAMPLING,
+)
+_TOOL_MARKERS = (INVOKE_JSON, INVOKE_TEXT, TOOL_ERROR)
 
 
 def is_inkling_tokenizer(tokenizer) -> bool:
@@ -32,8 +45,8 @@ def is_inkling_tokenizer(tokenizer) -> bool:
 
 
 def has_inkling_markers(text: str) -> bool:
-    """True when raw text contains Inkling's thinking or answer channel markers."""
-    return bool(text) and (THINKING in text or TEXT in text)
+    """True when raw text contains Inkling's message-channel markers."""
+    return bool(text) and any(marker in text for marker in _MARKERS)
 
 
 def _held_suffix(text: str) -> int:
@@ -102,19 +115,28 @@ class InklingChannelRewriter:
                 out.append(END)
             self.state = "message"
         elif marker == THINKING:
-            if state == "message":
+            if state in ("top", "message"):
                 out.append("<think>")
                 self.state = "thinking"
             else:
                 out.append(marker)
         elif marker == TEXT:
-            if state == "message":
+            if state in ("top", "message"):
                 self.state = "text"
             elif state == "thinking":
                 out.append("</think>")
                 self.state = "text"
             else:
                 out.append(marker)
+        elif marker in _TOOL_MARKERS:
+            if state == "thinking":
+                out.append("</think>")
+            if self.keep_tool_calls:
+                if state == "message":
+                    out.append(MESSAGE + marker)
+                else:
+                    out.append(marker)
+            self.state = "raw"
         elif marker == END:
             if state == "thinking":
                 out.append("</think>")

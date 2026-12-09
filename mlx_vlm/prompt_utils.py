@@ -973,7 +973,7 @@ def get_chat_template(
             )
 
         try:
-            return template_processor.apply_chat_template(
+            rendered = template_processor.apply_chat_template(
                 messages,
                 tokenize=tokenize,
                 add_generation_prompt=add_generation_prompt,
@@ -983,6 +983,33 @@ def get_chat_template(
             if chat_template_override is None and _missing_template_error(e):
                 return _messages_to_plain_prompt()
             raise
+        if (
+            add_generation_prompt
+            and not tokenize
+            and isinstance(rendered, str)
+            and not template_kwargs.get("tools")
+            and (
+                kwargs.get("enable_thinking") is False
+                or kwargs.get("reasoning") is False
+                or kwargs.get("reasoning_effort") == "none"
+                or (
+                    isinstance(kwargs.get("reasoning_effort"), (int, float))
+                    and not isinstance(kwargs.get("reasoning_effort"), bool)
+                    and float(kwargs.get("reasoning_effort")) <= 0.0
+                )
+            )
+            and rendered.endswith("<|end_message|>")
+        ):
+            from .server.inkling_channels import MESSAGE, TEXT, is_inkling_tokenizer
+
+            base_tok = (
+                template_processor.tokenizer
+                if hasattr(template_processor, "tokenizer")
+                else template_processor
+            )
+            if is_inkling_tokenizer(base_tok):
+                rendered = f"{rendered}{MESSAGE}{TEXT}"
+        return rendered
     except AttributeError:
         return _messages_to_plain_prompt()
 
