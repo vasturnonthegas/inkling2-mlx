@@ -854,10 +854,22 @@ def stream_generate(
 
     # Set up thinking budget criteria if requested
     thinking_budget = kwargs.pop("thinking_budget", None)
-    thinking_end_token = kwargs.pop("thinking_end_token", DEFAULT_THINKING_END_TOKEN)
-    thinking_start_token = kwargs.pop(
-        "thinking_start_token", DEFAULT_THINKING_START_TOKEN
-    )
+    thinking_end_token = kwargs.pop("thinking_end_token", None)
+    thinking_start_token = kwargs.pop("thinking_start_token", None)
+    if thinking_end_token is None or thinking_start_token is None:
+        inkling_tok = False
+        if thinking_budget is not None:
+            from ..server.inkling_channels import is_inkling_tokenizer
+
+            inkling_tok = is_inkling_tokenizer(tokenizer)
+        if thinking_start_token is None:
+            thinking_start_token = (
+                "<|content_thinking|>" if inkling_tok else DEFAULT_THINKING_START_TOKEN
+            )
+        if thinking_end_token is None:
+            thinking_end_token = (
+                "<|end_message|>" if inkling_tok else DEFAULT_THINKING_END_TOKEN
+            )
     # With no override, track thinking only when a delimiter actually opens it.
     enable_thinking = kwargs.pop("enable_thinking", None) is not False
 

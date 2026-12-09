@@ -488,6 +488,10 @@ def generate_step(
         should_chunk = (
             prefill_step_size is not None and inputs_embeds.shape[1] > 1
         ) or bool(checkpoint_lengths)
+        if quantized_kv_start == 0 and any(
+            isinstance(entry, cache.CacheList) for entry in prompt_cache
+        ):
+            quantize_cache_fn(prompt_cache)
         if prefill_step_size is not None and should_chunk:
             # Chunked prefill with embeddings
             total_tokens = inputs_embeds.shape[1]
@@ -1166,26 +1170,20 @@ class GenerationBatch:
         self.logits_processors = logits_processors or []
         self.thinking_budget_criteria = thinking_budget_criteria or []
         self.row_stop_tokens = (
-            list(row_stop_tokens)
-            if row_stop_tokens is not None
-            else [None] * len(uids)
+            list(row_stop_tokens) if row_stop_tokens is not None else [None] * len(uids)
         )
         self.ignore_eos = (
             list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
         )
         self.row_stop_tokens = (
-            list(row_stop_tokens)
-            if row_stop_tokens is not None
-            else [None] * len(uids)
+            list(row_stop_tokens) if row_stop_tokens is not None else [None] * len(uids)
         )
         self.ignore_eos = (
             list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
         )
         self._apc_coordinator = apc_coordinator
         self._apc_decode_meta = (
-            list(apc_decode_meta)
-            if apc_decode_meta is not None
-            else [None] * len(uids)
+            list(apc_decode_meta) if apc_decode_meta is not None else [None] * len(uids)
         )
         self.token_context = [list(ctx) for ctx in (token_context or [])]
         self._ensure_token_context()
@@ -1602,10 +1600,7 @@ class GenerationBatch:
             finish_reason = None
             self._num_tokens[i] += 1
             tok = tokens[i]
-            if (
-                i < len(self._apc_decode_meta)
-                and self._apc_decode_meta[i] is not None
-            ):
+            if i < len(self._apc_decode_meta) and self._apc_decode_meta[i] is not None:
                 self._apc_decode_meta[i]["token_ids"].append(int(tok))
             if (
                 i < len(self.thinking_budget_criteria)
@@ -1783,9 +1778,7 @@ class SpeculativeGenerationBatch:
         self.greedy_sampling = greedy_sampling
         self.thinking_budget_criteria = thinking_budget_criteria or []
         self.row_stop_tokens = (
-            list(row_stop_tokens)
-            if row_stop_tokens is not None
-            else [None] * len(uids)
+            list(row_stop_tokens) if row_stop_tokens is not None else [None] * len(uids)
         )
         self.ignore_eos = (
             list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
@@ -2208,9 +2201,7 @@ class PromptProcessingBatch:
         self.logits_processors = logits_processors or []
         self.thinking_budget_criteria = thinking_budget_criteria or []
         self.row_stop_tokens = (
-            list(row_stop_tokens)
-            if row_stop_tokens is not None
-            else [None] * len(uids)
+            list(row_stop_tokens) if row_stop_tokens is not None else [None] * len(uids)
         )
         self.ignore_eos = (
             list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
@@ -2707,7 +2698,9 @@ class PromptProcessingBatch:
         # Roll any right-padding into left-padding so the cache decoded by
         # GenerationBatch sees a canonical layout, and clear left_padding flags
         # on ArraysCache instances so batched decode skips masked-conv kernels.
-        has_right_pad = bool(self._right_pad_per_row is not None and any(self._right_pad_per_row))
+        has_right_pad = bool(
+            self._right_pad_per_row is not None and any(self._right_pad_per_row)
+        )
         for c in self.prompt_cache:
             finalize = getattr(c, "finalize", None)
             if has_right_pad:

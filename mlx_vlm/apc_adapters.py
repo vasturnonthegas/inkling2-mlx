@@ -264,6 +264,16 @@ def register_default_capabilities() -> None:
     except ImportError:
         # TurboQuant is optional in stripped-down installations.
         pass
+    try:
+        from .models.inkling2.kv_cache import (
+            InklingPagedKVCache,
+            InklingQuantizedKVCache,
+        )
+
+        register_capability(InklingQuantizedKVCache, Capability.CHECKPOINT)
+        register_capability(InklingPagedKVCache, Capability.CHECKPOINT)
+    except ImportError:
+        pass
     _DEFAULTS_REGISTERED = True
 
 
