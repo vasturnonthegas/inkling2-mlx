@@ -1353,7 +1353,7 @@ class ArraysCache(_BaseCache):
 
     def extract(self, idx):
         cache = type(self)(len(self.cache))
-        cache.cache = [c[idx : idx + 1] for c in self.cache]
+        cache.cache = [c[idx : idx + 1] if c is not None else None for c in self.cache]
         return cache
 
     def prepare(self, lengths=None, **kwargs):
@@ -1642,11 +1642,15 @@ class CacheList(_BaseCache):
 
     def prepare(self, **kwargs):
         for c in self.caches:
-            c.prepare(**kwargs)
+            prepare = getattr(c, "prepare", None)
+            if callable(prepare):
+                prepare(**kwargs)
 
     def finalize(self):
         for c in self.caches:
-            c.finalize()
+            finalize = getattr(c, "finalize", None)
+            if callable(finalize):
+                finalize()
 
     def size(self):
         return max(c.size() for c in self.caches)

@@ -72,10 +72,7 @@ from mlx_vlm.models.cache import (
 )
 from mlx_vlm.models.deepseek_v41.language import DeepseekV41Cache
 from mlx_vlm.models.hy_v4.cache import HyV4KVCache
-from mlx_vlm.models.inkling2.kv_cache import (
-    InklingPagedKVCache,
-    InklingQuantizedKVCache,
-)
+from mlx_vlm.models.inkling2.kv_cache import InklingQuantizedKVCache
 from mlx_vlm.models.minimax_m3_vl.language import (
     MiniMaxM3BatchKVCache,
     MiniMaxM3KVCache,

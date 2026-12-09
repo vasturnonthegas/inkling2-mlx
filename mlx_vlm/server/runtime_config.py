@@ -196,6 +196,14 @@ KNOBS: Tuple[
         "Speculative draft kind (auto if unset).",
     ),
     (
+        "dspark_enabled",
+        "bool",
+        True,
+        (),
+        None,
+        "Live toggle to allow DSpark/MTP speculative decoding when a compatible drafter is loaded.",
+    ),
+    (
         "vision_cache_size",
         "int",
         20,
@@ -238,6 +246,7 @@ _IMAGE_PIXEL_LIMITS: Tuple[str, ...] = ("min_pixels", "max_pixels")
 _LIVE_KNOBS: Tuple[str, ...] = (
     "max_kv_size",
     "token_queue_timeout",
+    "dspark_enabled",
     *_IMAGE_PIXEL_LIMITS,
 )
 
@@ -335,6 +344,7 @@ class RuntimeConfig:
     token_queue_timeout: Optional[float] = DEFAULT_TOKEN_QUEUE_TIMEOUT
     draft_model: Optional[str] = None
     draft_kind: Optional[str] = None
+    dspark_enabled: bool = True
     vision_cache_size: int = 20
     min_pixels: Optional[int] = None
     max_pixels: Optional[int] = None
@@ -394,6 +404,8 @@ class RuntimeConfig:
             token_queue_timeout=_env_token_queue_timeout(),
             draft_model=os.environ.get("MLX_VLM_DRAFT_MODEL") or None,
             draft_kind=os.environ.get("MLX_VLM_DRAFT_KIND") or None,
+            dspark_enabled=os.environ.get("MLX_VLM_DSPARK_ENABLED", "1").lower()
+            in ("1", "true", "yes"),
             vision_cache_size=int(os.environ.get("MLX_VLM_VISION_CACHE_SIZE", "20")),
             min_pixels=_env_int("MLX_VLM_MIN_PIXELS", None),
             max_pixels=_env_int("MLX_VLM_MAX_PIXELS", None),

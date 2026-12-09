@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
-from typing import Callable, Generator, List, Optional, Tuple
+from typing import Callable, Generator, List, Optional, Tuple, Union
 
 import mlx.core as mx
 from fastapi import HTTPException
@@ -58,6 +58,7 @@ from .sessions import DecodeProgress, InferenceSession
 
 logger = logging.getLogger("mlx_vlm.server")
 
+DEFAULT_BATCH_COALESCE_MS = 2.0
 DEFAULT_SPECULATIVE_BATCH_COALESCE_MS = 5.0
 DEFAULT_LOG_PROGRESS_INTERVAL = 10
 DEFAULT_ENABLE_THINKING = False
@@ -83,12 +84,12 @@ def load_local_drafter(target, path, kind, block_size):
         return None, None
     from ..speculative.drafters import load_drafter, validate_drafter_compatibility
 
-    draft, resolved_kind = load_drafter(path, kind=kind)
     try:
+        draft, resolved_kind = load_drafter(path, kind=kind)
         validate_drafter_compatibility(target, draft, resolved_kind)
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError, OSError, KeyError) as exc:
         logger.warning(
-            "Speculative drafter is incompatible with the target model; "
+            "Speculative drafter is unavailable or incompatible with the target model; "
             "falling back to autoregressive generation: %s",
             exc,
         )
@@ -121,6 +122,18 @@ def get_max_num_seqs():
     return n if n > 0 else None
 
 
+def get_max_sessions():
+    """Configured concurrent session checkpoint count (None = unset)."""
+    raw = os.environ.get("MLX_VLM_MAX_SESSIONS", "")
+    if not raw:
+        return None
+    try:
+        n = int(raw)
+    except ValueError:
+        return None
+    return n if n > 0 else None
+
+
 def get_server_max_tokens():
     return int(os.environ.get("MLX_VLM_MAX_TOKENS", DEFAULT_MAX_TOKENS))
 
@@ -137,6 +150,14 @@ def get_server_max_pixels():
 
 def get_token_queue_timeout():
     return runtime.config.token_queue_timeout
+
+
+def get_batch_coalesce_s():
+    raw = os.environ.get("MLX_VLM_BATCH_COALESCE_MS", str(DEFAULT_BATCH_COALESCE_MS))
+    try:
+        return max(0.0, float(raw)) / 1000.0
+    except ValueError:
+        return DEFAULT_BATCH_COALESCE_MS / 1000.0
 
 
 def get_speculative_batch_coalesce_s():
@@ -709,7 +730,7 @@ class GenerationArguments:
     logit_bias: Optional[dict] = None
     enable_thinking: bool = DEFAULT_ENABLE_THINKING
     reasoning: Optional[bool] = None
-    reasoning_effort: Optional[str] = None
+    reasoning_effort: Optional[Union[str, float]] = None
     thinking_budget: Optional[int] = None
     thinking_start_token: Optional[str] = None
     thinking_end_token: Optional[str] = None
@@ -726,6 +747,9 @@ class GenerationArguments:
     cache_prefix: Optional[str] = None
     cache_checkpoint_len: int = 0
     emit_prompt_progress: bool = False
+    dspark: Optional[bool] = None
+    stop_token_ids: Optional[List[int]] = None
+    ignore_eos: bool = False
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
@@ -1296,7 +1320,11 @@ class ResponseGenerator:
             )
         ):
             raise ValueError("This diffusion model does not expose resumable blocks.")
-        if self.draft_model is not None and args.logits_processors is not None:
+        if (
+            self.draft_model is not None
+            and args.dspark is True
+            and args.logits_processors is not None
+        ):
             raise ValueError(
                 "Structured response_format is not supported with speculative decoding."
             )
@@ -1382,6 +1410,123 @@ class ResponseGenerator:
         self.requests.put(queued_request)
 
         # Block until the GPU thread sends back the context
+        ctx = rqueue.get()
+        if isinstance(ctx, Exception):
+            raise ctx
+
+        if session is not None:
+            session.context = ctx
+            return ctx, session.reader(timeout=get_token_queue_timeout())
+
+        return ctx, _TokenIterator(
+            rqueue, ctx.uid, self._cancel, get_token_queue_timeout()
+        )
+
+    def tokenize_prompt(
+        self, prompt: str, *, add_special_tokens: Optional[bool] = None
+    ) -> List[int]:
+        """Encode a text prompt into token IDs under the shared tokenizer lock."""
+        self.wait_until_ready()
+        if add_special_tokens is None:
+            add_special_tokens = (
+                getattr(self.processor, "chat_template", None) is None
+                if getattr(getattr(self.model, "config", None), "model_type", None)
+                in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
+                else True
+            )
+        tokenizer_lock = getattr(self, "_tokenizer_lock", None)
+        with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+            encoded = self.tokenizer.encode(
+                prompt, add_special_tokens=bool(add_special_tokens)
+            )
+        if hasattr(encoded, "tolist"):
+            encoded = encoded.tolist()
+        return [int(tok) for tok in encoded]
+
+    def generate_from_ids(
+        self,
+        prompt_token_ids: List[int],
+        args: Optional[GenerationArguments] = None,
+        session: Optional[InferenceSession] = None,
+    ) -> Tuple[GenerationContext, "_TokenIterator"]:
+        """Run autoregressive generation directly from raw prompt token IDs."""
+        self.wait_until_ready()
+        token_list = [int(tok) for tok in prompt_token_ids]
+        if not token_list:
+            raise ValueError("prompt token IDs must not be empty")
+        args = args or GenerationArguments(max_tokens=get_server_max_tokens())
+        if (
+            session is not None
+            and is_diffusion_model(self.model)
+            and not callable(
+                getattr(self.model.language_model, "generate_blocks", None)
+            )
+        ):
+            raise ValueError("This diffusion model does not expose resumable blocks.")
+        if (
+            self.draft_model is not None
+            and args.dspark is True
+            and args.logits_processors is not None
+        ):
+            raise ValueError(
+                "Structured response_format is not supported with speculative decoding."
+            )
+
+        rqueue: Queue = Queue()
+        request_started_at = time.perf_counter()
+        input_ids = mx.array([token_list], dtype=mx.int32)
+        raw_inputs = {"input_ids": input_ids}
+        prompt_tokens = len(token_list)
+        _check_configured_context_budget(prompt_tokens, args.max_tokens)
+
+        tokenizer_lock = getattr(self, "_tokenizer_lock", None)
+        with tokenizer_lock if tokenizer_lock is not None else nullcontext():
+            thinking_budget_criteria = self._make_thinking_budget_criteria(
+                args, input_ids
+            )
+
+        apc_semantic_hash = None
+        if getattr(self, "apc_mode", None) is not None:
+            apc_semantic_hash = _apc.semantic_extra_hash(
+                tenant=getattr(args, "tenant_id", None),
+                image_hash=0,
+                media={"audio": None, "video": None},
+                model=getattr(self.model, "language_model", self.model),
+                processor=self.processor,
+            )
+
+        request_id = f"{id(rqueue):x}"
+        if runtime.distributed_worker is not None:
+            from .distributed_schedule import request_scope
+
+            scope = request_scope.get()
+            if scope is None:
+                raise ValueError(
+                    "Distributed generation requires a coordinator request ID"
+                )
+            request_id = scope.next_id()
+        queued_request = QueuedGenerationRequest(
+            rqueue=rqueue,
+            raw_inputs=raw_inputs,
+            prompt_tokens=prompt_tokens,
+            args=args,
+            thinking_budget_criteria=thinking_budget_criteria,
+            images=None,
+            videos=None,
+            audio=None,
+            apc_semantic_hash=apc_semantic_hash,
+            request_id=request_id,
+            queued_at=request_started_at,
+            session=session,
+        )
+        logger.info(
+            "Generation queued (raw IDs): request=%s prompt_tokens=%d max_tokens=%d",
+            request_id,
+            prompt_tokens,
+            args.max_tokens,
+        )
+        self.requests.put(queued_request)
+
         ctx = rqueue.get()
         if isinstance(ctx, Exception):
             raise ctx
@@ -1706,10 +1851,23 @@ class ResponseGenerator:
             processors.extend(request_processors)
         return processors
 
+    def _thinking_token_pair(self, args: GenerationArguments) -> Tuple[str, str]:
+        if args.thinking_start_token or args.thinking_end_token:
+            return (
+                args.thinking_start_token or DEFAULT_THINKING_START_TOKEN,
+                args.thinking_end_token or DEFAULT_THINKING_END_TOKEN,
+            )
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is not None:
+            from .inkling_channels import END, THINKING, is_inkling_tokenizer
+
+            if is_inkling_tokenizer(tokenizer):
+                return THINKING, END
+        return DEFAULT_THINKING_START_TOKEN, DEFAULT_THINKING_END_TOKEN
+
     def _thinking_token_ids(self, args: GenerationArguments) -> Tuple[int, int]:
         tokenizer = self.tokenizer
-        thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
-        thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
+        thinking_start_token, thinking_end_token = self._thinking_token_pair(args)
         thinking_start_token_id = tokenizer.encode(
             thinking_start_token, add_special_tokens=False
         )[-1]
@@ -1757,8 +1915,7 @@ class ResponseGenerator:
         args: GenerationArguments,
         processors: List[Callable[[mx.array, mx.array], mx.array]],
     ) -> List[Callable[[mx.array, mx.array], mx.array]]:
-        thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
-        thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
+        thinking_start_token, thinking_end_token = self._thinking_token_pair(args)
         return [
             ThinkingAwareLogitsProcessor(
                 processor=processor,
@@ -1776,8 +1933,7 @@ class ResponseGenerator:
         if args.thinking_budget is None:
             return None
         tokenizer = self.tokenizer
-        thinking_start_token = args.thinking_start_token or DEFAULT_THINKING_START_TOKEN
-        thinking_end_token = args.thinking_end_token or DEFAULT_THINKING_END_TOKEN
+        thinking_start_token, thinking_end_token = self._thinking_token_pair(args)
         prompt_preopens_thinking = self._prompt_has_open_thinking(args, input_ids)
         return ThinkingBudgetCriteria(
             tokenizer=tokenizer,
@@ -1899,19 +2055,37 @@ class ResponseGenerator:
                 clear_mlx_streams()
                 mx.clear_cache()
 
+    def _request_uses_drafter(self, args) -> bool:
+        if getattr(self, "draft_model", None) is None:
+            return False
+        if getattr(args, "logits_processors", None) is not None:
+            return False
+        if getattr(args, "logit_bias", None):
+            return False
+        if bool(getattr(args, "logprobs", False)):
+            return False
+        req_dspark = getattr(args, "dspark", None)
+        if req_dspark is not None:
+            return bool(req_dspark)
+        return bool(runtime.config.dspark_enabled)
+
     def _start_batch_request(self, request, batch_gen, active, generation_stream):
         rqueue = request.rqueue
         raw_inputs = request.raw_inputs
         prompt_tokens = request.prompt_tokens
         args = request.args
         images = request.images
+        use_drafter = self._request_uses_drafter(args)
         log_state = self._log_prefill_started(request, backend="continuous_batching")
         if batch_gen is None:
+            max_seqs = get_max_num_seqs() or 0
             batch_gen = BatchGenerator(
                 self.model.language_model,
                 self.processor,
                 stop_tokens=self.stop_tokens,
                 sampler=self._make_sampler(args),
+                completion_batch_size=max(32, max_seqs),
+                prefill_batch_size=max(8, max_seqs),
                 kv_bits=self.kv_bits,
                 kv_key_bits=getattr(self, "kv_key_bits", None),
                 kv_value_bits=getattr(self, "kv_value_bits", None),
@@ -1925,9 +2099,11 @@ class ResponseGenerator:
                 stream=generation_stream,
                 manage_wired_limit=False,
                 apc_manager=self.apc_manager,
-                draft_model=self.draft_model,
-                draft_kind=self.draft_kind,
-                draft_block_size=self._effective_draft_block_size(),
+                draft_model=self.draft_model if use_drafter else None,
+                draft_kind=self.draft_kind if use_drafter else None,
+                draft_block_size=(
+                    self._effective_draft_block_size() if use_drafter else None
+                ),
                 greedy_sampling=args.temperature == 0,
                 prefill_step_size=self._effective_prefill_step_size(),
             )
@@ -1948,6 +2124,10 @@ class ResponseGenerator:
         has_embeds = bool(gen_kwargs.get("inputs_embeds") is not None)
         if args.cache_checkpoint_len:
             gen_kwargs["_apc_checkpoint_len"] = args.cache_checkpoint_len
+        if getattr(args, "stop_token_ids", None):
+            gen_kwargs["_stop_token_ids"] = list(args.stop_token_ids)
+        if getattr(args, "ignore_eos", False):
+            gen_kwargs["_ignore_eos"] = True
         # Preserve tenant isolation for manually queued requests
         # that predate server-side semantic hash computation.
         if request.apc_semantic_hash is None and getattr(args, "tenant_id", None):
@@ -1994,9 +2174,7 @@ class ResponseGenerator:
             "prompt_tps": None,
             "cached_tokens": 0,
             "spec_snapshot": (
-                speculative_stats_snapshot(self.draft_model)
-                if self.draft_model is not None
-                else None
+                speculative_stats_snapshot(self.draft_model) if use_drafter else None
             ),
             **log_state,
         }
@@ -2006,6 +2184,7 @@ class ResponseGenerator:
     def _batch_key(self, request):
         """Only combine requests with compatible sampling and output settings."""
         args = request.args
+        use_drafter = self._request_uses_drafter(args)
         key = tuple(
             getattr(args, name)
             for name in (
@@ -2018,11 +2197,11 @@ class ResponseGenerator:
                 "typical_p",
                 "logprobs",
             )
-        )
+        ) + (use_drafter,)
         # DFlash and MTP own extractable per-row state. Other speculative iterators
         # still require a dedicated group to retain their generator closure.
         if (
-            self.draft_model is not None
+            use_drafter
             and request.session is not None
             and self.draft_kind not in ("dflash", "mtp")
         ):
@@ -2201,14 +2380,19 @@ class ResponseGenerator:
             running = sum(len(active) for _, active in groups.values())
             capacity = None if max_num_seqs is None else max(0, max_num_seqs - running)
             if scheduler is None:
+                coalesce_s = 0.0
+                if not running:
+                    if (
+                        self.draft_model is not None
+                        and runtime.config.dspark_enabled
+                    ):
+                        coalesce_s = get_speculative_batch_coalesce_s()
+                    elif max_num_seqs is None or max_num_seqs > 1:
+                        coalesce_s = get_batch_coalesce_s()
                 new_items, should_stop = self._collect_pending_requests(
                     active=bool(running),
                     capacity=capacity,
-                    coalesce_s=(
-                        get_speculative_batch_coalesce_s()
-                        if not running and self.draft_model is not None
-                        else 0.0
-                    ),
+                    coalesce_s=coalesce_s,
                 )
             if should_stop and not running:
                 break

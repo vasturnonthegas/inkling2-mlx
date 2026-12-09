@@ -165,3 +165,41 @@ def test_detection_helpers():
     assert is_inkling_tokenizer(_Tokenizer())
     assert has_inkling_markers(TEXT.format("x"))
     assert not has_inkling_markers("<think>x</think>y")
+
+
+@pytest.mark.parametrize("chunk_size", [3, 19])
+def test_repeated_thinking_blocks_before_tool_and_text_parse(chunk_size):
+    """Multi-segment Inkling thinking + tool call + visible text streams cleanly."""
+    from mlx_vlm.server.responses_state import make_tool_thinking_stream_state
+
+    raw = (
+        THINK.format("First step.")
+        + CALL.format(json.dumps("a=1"))
+        + THINK.format("Second step after tool?")
+        + TEXT.format("Done.")
+        + END
+    )
+    reasoning, content = _split_thinking(raw, processor=_Processor())
+    assert reasoning == "First step.\n\nSecond step after tool?"
+    assert content == "Done."
+
+    parsed = parse_assistant_tool_calls(raw, inkling, TOOLS)
+    assert len(parsed.calls) == 1
+    assert parsed.calls[0]["function"]["name"] == "write_file"
+
+    visible = make_response_stream_state(_Processor())
+    tool_stream = make_tool_thinking_stream_state(_Processor())
+    vis_r, vis_c, tool_chunks = "", "", ""
+    for offset in range(0, len(raw), chunk_size):
+        last = offset + chunk_size >= len(raw)
+        piece = raw[offset : offset + chunk_size]
+        vd = visible.feed(piece, last=last)
+        td = tool_stream.feed(piece, last=last)
+        vis_r += vd.reasoning or ""
+        vis_c += vd.content or ""
+        tool_chunks += td.content or ""
+    assert "First step." in vis_r and "Second step after tool?" in vis_r
+    assert vis_c == "Done."
+    assert not has_inkling_markers(vis_c)
+    # Tool-channel markup remains intact for ToolCallDeltaState on tool_stream.
+    assert "write_file" in tool_chunks

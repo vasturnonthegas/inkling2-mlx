@@ -27,10 +27,10 @@ from .generation import (
     _count_prompt_tokens,
 )
 from .responses_state import (
-    ThinkingStreamState,
     ToolCallStreamState,
     finish_content_streams,
     make_response_stream_state,
+    make_tool_thinking_stream_state,
     parse_assistant_tool_calls,
     prompt_has_open_thinking,
     strip_protocol_markers,
@@ -43,6 +43,12 @@ logger = logging.getLogger("mlx_vlm.server")
 _INHERIT_ADAPTER = None
 get_cached_model = None
 _build_gen_args = None
+
+
+def _maybe_clear_idle_cache():
+    if runtime.response_generator is None:
+        mx.clear_cache()
+        gc.collect()
 _read_tenant_id = None
 _preflight_stream_context_budget = None
 _as_plain_dict = None
@@ -364,6 +370,21 @@ def _anthropic_content_blocks_to_text_and_tools(
     return content, tool_calls, tool_results
 
 
+def _extract_anthropic_thinking(content: Any) -> Optional[str]:
+    """Join non-empty text from Anthropic thinking content blocks for history replay."""
+    if not isinstance(content, list):
+        return None
+    parts = []
+    for raw_item in content:
+        item = _as_plain_dict(raw_item)
+        if not isinstance(item, dict) or item.get("type") != "thinking":
+            continue
+        thought = item.get("thinking")
+        if thought:
+            parts.append(str(thought))
+    return "\n\n".join(parts) if parts else None
+
+
 def _anthropic_messages_to_internal(
     request: AnthropicRequest,
 ) -> Tuple[
@@ -380,8 +401,15 @@ def _anthropic_messages_to_internal(
         content, tool_calls, tool_results = _anthropic_content_blocks_to_text_and_tools(
             message.role, message.content, images
         )
-        if content or tool_calls or not tool_results:
+        reasoning_text = (
+            _extract_anthropic_thinking(message.content)
+            if message.role == "assistant"
+            else None
+        )
+        if content or tool_calls or reasoning_text or not tool_results:
             msg: Dict[str, Any] = {"role": message.role, "content": content}
+            if reasoning_text:
+                msg["reasoning_content"] = reasoning_text
             if tool_calls:
                 msg["tool_calls"] = tool_calls
                 if not content:
@@ -415,6 +443,11 @@ def _anthropic_request_with_derived_fields(
             request.thinking_budget = int(budget)
 
     output_config = _as_plain_dict(request.output_config)
+    if request.reasoning_effort is None and isinstance(output_config, dict):
+        effort = output_config.get("effort")
+        if effort is not None:
+            request.reasoning_effort = effort
+            request.model_fields_set.add("reasoning_effort")
     if request.response_format is None and isinstance(output_config, dict):
         fmt = _as_plain_dict(output_config.get("format"))
         if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
@@ -509,6 +542,17 @@ class StopSequenceStreamState:
         return hold
 
 
+def _anthropic_emit_thinking(gen_args: Any, processor: Any) -> bool:
+    if gen_args.enable_thinking:
+        return True
+    if gen_args.reasoning is False or gen_args.reasoning_effort == "none":
+        return False
+    from .inkling_channels import is_inkling_tokenizer
+
+    base_tok = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+    return base_tok is not None and is_inkling_tokenizer(base_tok)
+
+
 def _anthropic_content_from_generation(
     reasoning: Optional[str],
     content: str,
@@ -569,6 +613,7 @@ async def anthropic_messages_endpoint(http_request: Request):
             return _anthropic_error_response(400, str(e))
         if tools and tool_module is not None:
             gen_args.skip_special_tokens = False
+        emit_thinking = _anthropic_emit_thinking(gen_args, processor)
 
         template_kwargs = gen_args.to_template_kwargs()
         if tool_choice is not None:
@@ -719,7 +764,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                         return full_output
                     call_start = full_output.find(tc_start)
                     while call_start >= 0:
-                        thinking_prefix = ThinkingStreamState(
+                        thinking_prefix = make_tool_thinking_stream_state(
+                            processor,
                             starts_in_thinking,
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
@@ -829,7 +875,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                         )
                         delta_content = stop_state.feed(delta_content)
 
-                        if delta_reasoning is not None and gen_args.enable_thinking:
+                        if delta_reasoning is not None and emit_thinking:
                             yield open_block("thinking")
                             yield _sse_event(
                                 "content_block_delta",
@@ -885,7 +931,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                     tail = stop_state.feed(tail, last=True)
                     for event in start_message_event():
                         yield event
-                    if tail_reasoning and gen_args.enable_thinking:
+                    if tail_reasoning and emit_thinking:
                         yield open_block("thinking")
                         yield _sse_event(
                             "content_block_delta",
@@ -1003,7 +1049,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                         finish_reason=anth_stop_reason,
                         image_count=len(images),
                         structured_output=bool(gen_args.logits_processors),
-                        thinking_enabled=bool(gen_args.enable_thinking),
+                        thinking_enabled=bool(emit_thinking),
                         tool_parser=tool_parser_type,
                         tool_calls=bool(parsed_tool_calls),
                     )
@@ -1042,8 +1088,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                             stream=True,
                             error="stream_closed_before_completion",
                         )
-                    mx.clear_cache()
-                    gc.collect()
+                    _maybe_clear_idle_cache()
 
             return StreamingResponse(
                 stream_generator(),
@@ -1156,7 +1201,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 reasoning,
                 content,
                 parsed_tool_calls=parsed_tool_calls,
-                include_thinking=bool(gen_args.enable_thinking),
+                include_thinking=bool(emit_thinking),
             )
             stop_reason = _anthropic_stop_reason(
                 finish_reason,
@@ -1209,8 +1254,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 tool_calls=bool(parsed_tool_calls),
             )
             runtime.metrics.record_success(envelope)
-            mx.clear_cache()
-            gc.collect()
+            _maybe_clear_idle_cache()
             return response
 
         except PromptTooLongError as e:
@@ -1220,8 +1264,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                 stream=False,
                 error=str(e),
             )
-            mx.clear_cache()
-            gc.collect()
+            _maybe_clear_idle_cache()
             return _anthropic_error_response(400, str(e))
         except Exception as e:
             runtime.metrics.record_failure(
@@ -1231,16 +1274,14 @@ async def anthropic_messages_endpoint(http_request: Request):
                 error=str(e),
             )
             traceback.print_exc()
-            mx.clear_cache()
-            gc.collect()
+            _maybe_clear_idle_cache()
             return _anthropic_error_response(
                 500, f"Generation failed: {e}", "api_error"
             )
 
     except Exception as e:
         traceback.print_exc()
-        mx.clear_cache()
-        gc.collect()
+        _maybe_clear_idle_cache()
         return _anthropic_error_response(500, str(e), "api_error")
 
 

@@ -102,13 +102,30 @@ def _request_field_or_default(request, field_name: str, default, *, config=None)
     return getattr(config, field_name, None)
 
 
-def _reasoning_effort_enabled(effort) -> Tuple[Optional[bool], Optional[str]]:
+def _reasoning_effort_enabled(
+    effort,
+) -> Tuple[Optional[bool], Optional[Union[str, float]]]:
     if effort is None:
         return None, None
+    if isinstance(effort, bool):
+        return (True, None) if effort else (False, "none")
+    if isinstance(effort, (int, float)):
+        val = float(effort)
+        if val <= 0.0:
+            return False, "none"
+        return True, val
     normalized = str(effort).strip().lower()
     if not normalized:
         return None, None
-    return normalized not in _DISABLED_REASONING_EFFORTS, normalized
+    if normalized in _DISABLED_REASONING_EFFORTS:
+        return False, "none"
+    try:
+        numeric = float(normalized)
+    except ValueError:
+        return True, normalized
+    if numeric <= 0.0:
+        return False, "none"
+    return True, numeric
 
 
 def _standard_reasoning_control(
@@ -212,7 +229,10 @@ def _build_gen_args(
         _standard_reasoning_control(request)
     )
     server_enable_thinking = get_server_enable_thinking()
-    if _request_field_is_set(request, "enable_thinking"):
+    if (
+        _request_field_is_set(request, "enable_thinking")
+        or getattr(request, "enable_thinking", None) is not None
+    ):
         enable_thinking = bool(getattr(request, "enable_thinking", False))
         template_reasoning = enable_thinking
     elif has_standard_reasoning:
@@ -223,6 +243,28 @@ def _build_gen_args(
         # Preserve a model template's native default when the server default is
         # off and the request did not express a reasoning preference.
         template_reasoning = True if server_enable_thinking else None
+
+    from .schemas import CompletionRequest
+
+    if (
+        processor is not None
+        and not isinstance(request, CompletionRequest)
+        and (template_reasoning is False or reasoning_effort == "none")
+    ):
+        from .inkling_channels import THINKING, is_inkling_tokenizer
+
+        base_tok = processor.tokenizer if hasattr(processor, "tokenizer") else processor
+        if base_tok is not None and is_inkling_tokenizer(base_tok):
+            if reasoning_effort is None:
+                reasoning_effort = "none"
+            if bool(getattr(request, "tools", None)):
+                try:
+                    thinking_id = base_tok.get_vocab().get(THINKING)
+                except Exception:
+                    thinking_id = None
+                if thinking_id is not None:
+                    logit_bias = dict(logit_bias) if logit_bias else {}
+                    logit_bias.setdefault(int(thinking_id), -100.0)
     temperature, top_p, top_k = resolve_sampling_defaults(
         config if config is not None else runtime.model_cache.get("config"),
         temperature=_request_field_or_default(request, "temperature", None),
@@ -230,6 +272,12 @@ def _build_gen_args(
         top_k=_request_field_or_default(request, "top_k", None),
     )
     image_defaults = runtime.config.image_pixel_limits()
+    raw_logprobs = getattr(request, "logprobs", False)
+    want_logprobs = (
+        raw_logprobs is not None and raw_logprobs is not False
+        if isinstance(raw_logprobs, int) and not isinstance(raw_logprobs, bool)
+        else bool(raw_logprobs)
+    )
     args = GenerationArguments(
         max_tokens=max_tokens,
         min_pixels=_request_field_or_default(
@@ -247,7 +295,7 @@ def _build_gen_args(
         p_less=getattr(request, "p_less", False),
         typical_p=getattr(request, "typical_p", 1.0),
         seed=getattr(request, "seed", None),
-        logprobs=bool(getattr(request, "logprobs", False)),
+        logprobs=want_logprobs,
         repetition_penalty=getattr(request, "repetition_penalty", None),
         repetition_context_size=_request_field_or_default(
             request,
@@ -309,6 +357,9 @@ def _build_gen_args(
             config=config,
         ),
         tenant_id=tenant_id,
+        dspark=getattr(request, "dspark", None),
+        stop_token_ids=getattr(request, "stop_token_ids", None),
+        ignore_eos=bool(getattr(request, "ignore_eos", False)),
     )
     if processor is not None:
         args.logits_processors = structured_logits_processor_builder(request, processor)
