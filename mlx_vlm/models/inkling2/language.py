@@ -23,7 +23,8 @@ import mlx.nn as nn
 
 from typing import Optional
 
-from ..base import LanguageModelOutput
+from ...quantization.nvfp4 import ScaledQuantizedSwitchLinear
+from ..base import LanguageModelOutput, project_logits
 from ..cache import (
     ArraysCache,
     BatchRotatingKVCache,
@@ -48,7 +49,16 @@ from ..inkling.language import (
 )
 from ..switch_layers import QuantizedSwitchLinear, SwitchGLU
 from .config import TextConfig, validate_sharding
-from .kernels import short_convolution_residual
+from .kernels import (
+    attention_residual_norm,
+    attn_res_ctrl_prep,
+    ctrl_blend_rms_norm,
+    dynamic_conv_state,
+    sconv_pair_state,
+    sconv_qkv_norm_one,
+    short_convolution_residual,
+    short_convolution_state_residual,
+)
 
 # One-token decode without per-step copies of the key/value history (inkling2-mlx).
 # Off: the attention below runs exactly as upstream. On: a one-row step of a single
@@ -126,7 +136,23 @@ FAST_TOPK_ROWS = True
 # FAST_ASYNC_EVERY layer visits (as speculative checks do), so the GPU runs the
 # early visits while Python builds the later ones. Same ops, same results.
 FAST_ASYNC_STEPS = True
-FAST_ASYNC_EVERY = 8
+FAST_ASYNC_EVERY = 1
+# Fused AttentionResidual + RMSNorm (+ optional BF16 round) across decode and prefill.
+FAST_ATTN_RES_NORM = True
+# Fused AttentionResidual + MessageController prep/blend + RMSNorm across decode and prefill.
+FAST_CTRL_FUSE = True
+# Stack 1-row attention QMV projections into single quantized_matmul launches.
+FAST_ATTN_STACK = True
+# Fuse 1-row k/v sconv + state write + q/k/r clip + v RMSNorm into one Metal launch.
+FAST_SCONV_QKV_NORM = True
+# Single-launch state-writing sconv kernels on prefill (L > 8) as well as decode.
+FAST_PREFILL_SCONV = True
+# Fold router sigmoid directly into the Metal top-k routing kernel.
+FAST_TOPK_LOGITS = True
+# Run SparseMoE one-row compiled visit on NVFP4 ScaledQuantizedSwitchLinear layers.
+FAST_NVFP4_VISIT = True
+# Narrow final AttentionResidual + RMSNorm to trailing logits_to_keep tokens when requested.
+FAST_LOGITS_TO_KEEP = True
 
 _METAL_OK = []
 
@@ -205,10 +231,8 @@ def _mask_with_sink(rel, proj, kref, sliding, rel_extent, sinks):
 
 
 def _gpu_ok():
-    """Metal is available (asked once per process) and the GPU is the default."""
-    if not _METAL_OK:
-        _METAL_OK.append(bool(mx.metal.is_available()))
-    return _METAL_OK[0] and mx.default_device() == mx.gpu
+    """Metal is available and the GPU is the default device."""
+    return bool(mx.metal.is_available()) and mx.default_device() == mx.gpu
 
 
 _ROW_MASK_SRC = r"""
@@ -653,7 +677,7 @@ def _attention_residual_layers(blocks, partial, queries, normalize_values):
     if (
         not FAST_ATTN_RES_ONEPASS
         or len(shape) != 3
-        or shape[0] * shape[1] > 8
+        or (shape[0] * shape[1] > 8 and not PREFILL_ATTN_RES)
         or len(inputs) > 8
         or queries.ndim != 3
         or not 1 <= queries.shape[1] <= 4
@@ -712,6 +736,18 @@ def _attention_residual_layers(blocks, partial, queries, normalize_values):
     )[0]
 
 
+def _norm_weight_f32(norm):
+    """Exact FP32 copy of an RMSNorm weight without mutating module keys."""
+    weight = norm["weight"]
+    if weight.dtype == mx.float32:
+        return weight
+    cached = vars(norm).get("_weight_f32_cache")
+    if cached is None or cached[0] is not weight:
+        cached = (weight, weight.astype(mx.float32))
+        object.__setattr__(norm, "_weight_f32_cache", cached)
+    return cached[1]
+
+
 def _norm_weight(norm, x):
     """An exact FP32 copy of an RMSNorm weight for FP32 rows (rms_norm would
     cast the weight on every call); None when not applicable."""
@@ -723,14 +759,7 @@ def _norm_weight(norm, x):
         and x.dtype == mx.float32
     ):
         return None
-    weight = norm["weight"]
-    if weight.dtype == mx.float32:
-        return weight
-    cached = norm.get("_weight_f32")
-    if cached is None or cached[0] is not weight:
-        cached = (weight, weight.astype(mx.float32))
-        norm._weight_f32 = cached
-    return cached[1]
+    return _norm_weight_f32(norm)
 
 
 def _rms(norm, x):
@@ -855,7 +884,7 @@ def _qkv_norm_fast(
     )
 
 
-@mx.compile
+@partial(mx.compile, shapeless=True)
 def _output_gate(out, gate):
     return (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
         out.dtype
@@ -955,6 +984,11 @@ def _route(x, weight, bias, top_k, route_scale):
     weights = mx.take_along_axis(scores, indices, axis=-1)
     weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20) * route_scale
     return indices, weights
+
+
+@partial(mx.compile, shapeless=True)
+def _route_logits(x, weight):
+    return x.astype(mx.float32) @ weight.astype(mx.float32).T
 
 
 @mx.compile
@@ -1061,40 +1095,8 @@ def _update_conv_cache(cache, index, state, inputs, mask):
     cache[index] = final
 
 
-_DYN_CONV_SRC = r"""
-    uint i = thread_position_in_grid.x;
-    const int L = x_shape[1];
-    const int C = x_shape[2];
-    if ((int)i >= L * C) return;
-    int c = (int)i % C;
-    int t = (int)i / C;
-    int h = c / (C / NH);
-    float xv = float(x[(size_t)t * x_strides[1] + (size_t)c * x_strides[2]]);
-    ctx[(size_t)(KM1 + t) * C + c] = xv;
-    if (t == 0) {
-        for (int s = 0; s < KM1; ++s)
-            ctx[(size_t)s * C + c] =
-                state[(size_t)s * state_strides[1] + (size_t)c * state_strides[2]];
-    }
-    float acc = 0.0f;
-    for (int lag = 0; lag < KS; ++lag) {
-        int p = t + KM1 - lag;
-        float v = p < KM1
-            ? state[(size_t)p * state_strides[1] + (size_t)c * state_strides[2]]
-            : float(x[(size_t)(p - KM1) * x_strides[1] + (size_t)c * x_strides[2]]);
-        float w = float(sw[(size_t)lag * sw_strides[0] + (size_t)c * sw_strides[1]])
-            + float(dyn[(size_t)t * dyn_strides[1]
-                        + (size_t)(h * KS + lag) * dyn_strides[2]]);
-        acc = acc + v * w;
-    }
-    out[i] = T((acc + xv) / divisor);
-"""
-_DYN_CONV_KERNEL = []
-_DYN_CONV_DIVISOR = {}
-
-
 def _dyn_conv_ok(mod, x, dyn, cache, mask):
-    """Whether the one-launch dynamic conv applies (one conversation, no mask)."""
+    """Whether the one-launch dynamic conv applies (no mask)."""
     k = mod.kernel_size
     if not (
         FAST_DECODE
@@ -1104,114 +1106,54 @@ def _dyn_conv_ok(mod, x, dyn, cache, mask):
         and mask is None
         and k >= 2
         and x.ndim == 3
-        and x.shape[0] == 1
-        and 1 <= x.shape[1] <= 8
         and x.dtype in _ATTN_RES_DTYPES
         and dyn.dtype in _ATTN_RES_DTYPES
-        and dyn.shape == (1, x.shape[1], mod.num_heads * k)
+        and dyn.shape == (x.shape[0], x.shape[1], mod.num_heads * k)
         and x.shape[-1] % mod.num_heads == 0
         and mod.static_weight.shape == (k, x.shape[-1])
         and mod.static_weight.dtype in _ATTN_RES_DTYPES
         and _gpu_ok()
     ):
         return False
+    is_spec = getattr(cache, "is_speculating", False)
     state = cache[mod.conv_idx]
-    return (
-        state is not None
-        and state.shape == (1, k - 1, x.shape[-1])
-        and state.dtype == mx.float32
+    if is_spec:
+        return (
+            x.shape[0] == 1
+            and 1 <= x.shape[1] <= 8
+            and state is not None
+            and state.shape == (1, k - 1, x.shape[-1])
+            and state.dtype == mx.float32
+        )
+    if x.shape[1] > 8 and not FAST_PREFILL_SCONV:
+        return False
+    return state is None or (
+        state.shape == (x.shape[0], k - 1, x.shape[-1]) and state.dtype == mx.float32
     )
 
 
 def _dyn_conv_fast(mod, x, dyn, cache):
-    """Dynamic short conv in one launch; the kernel also writes the fp32 context
-    concat(state, x), whose last rows are the next state. Same per-element
-    arithmetic as _dynamic_conv and _update_conv_cache (mask None)."""
-    if not _DYN_CONV_KERNEL:
-        _DYN_CONV_KERNEL.append(
-            mx.fast.metal_kernel(
-                name="inkling2_dynamic_conv",
-                input_names=["x", "state", "sw", "dyn", "divisor"],
-                output_names=["out", "ctx"],
-                source=_DYN_CONV_SRC,
-                ensure_row_contiguous=False,
-                compile_options={"math_mode": "safe"},
-            )
-        )
+    """Dynamic short conv in one launch, writing next fp32 state (or ctx when
+    speculating). Same per-element arithmetic as _dynamic_conv."""
     k = mod.kernel_size
-    divisor = _DYN_CONV_DIVISOR.get(k)
-    if divisor is None:
-        divisor = mx.array(math.sqrt(2 * k + 1), mx.float32)
-        _DYN_CONV_DIVISOR[k] = divisor
     state = cache[mod.conv_idx]
-    length, width = x.shape[1], x.shape[2]
-    out, ctx = _DYN_CONV_KERNEL[0](
-        inputs=[x, state, mod["static_weight"], dyn, divisor],
-        template=[
-            ("T", x.dtype),
-            ("NH", mod.num_heads),
-            ("KS", k),
-            ("KM1", k - 1),
-        ],
-        grid=(length * width, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[x.shape, (1, k - 1 + length, width)],
-        output_dtypes=[x.dtype, mx.float32],
+    if state is None:
+        state = mx.zeros((x.shape[0], k - 1, x.shape[-1]), mx.float32)
+    is_spec = getattr(cache, "is_speculating", False)
+    out, ns = dynamic_conv_state(
+        x, state, mod["static_weight"], dyn, mod.num_heads, k, is_spec
     )
-    if getattr(cache, "is_speculating", False):
-        cache.record_speculative_window(mod.conv_idx, ctx, k - 1)
-    cache[mod.conv_idx] = ctx[:, length:]
+    if is_spec:
+        cache.record_speculative_window(mod.conv_idx, ns, k - 1)
+        cache[mod.conv_idx] = ns[:, x.shape[1] :]
+    else:
+        cache[mod.conv_idx] = ns
     return out
 
 
-_SCONV_PAIR_SRC = r"""
-    uint i = thread_position_in_grid.x;
-    int C = kx_shape[2];
-    if ((int)i >= 2 * C) return;
-    bool second = (int)i >= C;
-    int c = second ? (int)i - C : (int)i;
-    float s0, s1, s2, x0;
-    float w0, w1, w2, w3;
-    if (second) {
-        s0 = float(vs[0 * vs_strides[1] + c * vs_strides[2]]);
-        s1 = float(vs[1 * vs_strides[1] + c * vs_strides[2]]);
-        s2 = float(vs[2 * vs_strides[1] + c * vs_strides[2]]);
-        x0 = float(vx[c * vx_strides[2]]);
-        w0 = vw[c * vw_strides[0] + 0 * vw_strides[1]];
-        w1 = vw[c * vw_strides[0] + 1 * vw_strides[1]];
-        w2 = vw[c * vw_strides[0] + 2 * vw_strides[1]];
-        w3 = vw[c * vw_strides[0] + 3 * vw_strides[1]];
-    } else {
-        s0 = float(ks[0 * ks_strides[1] + c * ks_strides[2]]);
-        s1 = float(ks[1 * ks_strides[1] + c * ks_strides[2]]);
-        s2 = float(ks[2 * ks_strides[1] + c * ks_strides[2]]);
-        x0 = float(kx[c * kx_strides[2]]);
-        w0 = kw[c * kw_strides[0] + 0 * kw_strides[1]];
-        w1 = kw[c * kw_strides[0] + 1 * kw_strides[1]];
-        w2 = kw[c * kw_strides[0] + 2 * kw_strides[1]];
-        w3 = kw[c * kw_strides[0] + 3 * kw_strides[1]];
-    }
-    float value = 0;
-    value = value + s0 * w0;
-    value = value + s1 * w1;
-    value = value + s2 * w2;
-    value = value + x0 * w3;
-    T y = T((value + x0) / divisor);
-    device T* yo = second ? vo : ko;
-    device float* no = second ? vn : kn;
-    yo[c] = y;
-    no[c] = s1;
-    no[C + c] = s2;
-    no[2 * C + c] = x0;
-"""
-_SCONV_PAIR_KERNEL = []
-_SCONV_PAIR_DIVISOR = {}
-
-
 def _sconv_pair(attn, k, v, conv, mask):
-    """k_sconv and v_sconv of a plain one-row sliding step in one launch, with
-    the next fp32 conv states written by the kernel; None when not applicable.
-    Same per-element arithmetic as short_convolution and _next_conv_state."""
+    """k_sconv and v_sconv of an unmasked sliding step in one launch, with
+    both next fp32 conv states written by the kernel; None when not applicable."""
     ksc, vsc = attn["k_sconv"], attn["v_sconv"]
     if not (
         FAST_DECODE
@@ -1225,25 +1167,21 @@ def _sconv_pair(attn, k, v, conv, mask):
         and ksc.kernel_size == 4
         and vsc.kernel_size == 4
         and k.ndim == 3
-        and k.shape[0] == 1
-        and k.shape[1] == 1
+        and (k.shape[1] <= 8 or FAST_PREFILL_SCONV)
         and v.shape == k.shape
-        and k.dtype == mx.bfloat16
+        and k.dtype in _ATTN_RES_DTYPES
         and v.dtype == k.dtype
-        and k.shape[-1] % 128 == 0
         and _gpu_ok()
     ):
         return None
-    width = k.shape[-1]
+    batch, _, width = k.shape
     ks, vs = conv[ksc.conv_idx], conv[vsc.conv_idx]
     kw, vw = ksc["conv"]["weight"], vsc["conv"]["weight"]
     if (
-        ks is None
-        or vs is None
-        or ks.shape != (1, 3, width)
-        or vs.shape != (1, 3, width)
-        or ks.dtype != mx.float32
-        or vs.dtype != mx.float32
+        (ks is not None and (ks.shape != (batch, 3, width) or ks.dtype != mx.float32))
+        or (
+            vs is not None and (vs.shape != (batch, 3, width) or vs.dtype != mx.float32)
+        )
         or kw.ndim != 3
         or vw.ndim != 3
         or kw.shape[0] != width
@@ -1252,29 +1190,11 @@ def _sconv_pair(attn, k, v, conv, mask):
         or vw.shape[1] != 4
     ):
         return None
-    if not _SCONV_PAIR_KERNEL:
-        _SCONV_PAIR_KERNEL.append(
-            mx.fast.metal_kernel(
-                name="inkling2_sconv_pair",
-                input_names=["kx", "vx", "ks", "vs", "kw", "vw", "divisor"],
-                output_names=["ko", "vo", "kn", "vn"],
-                source=_SCONV_PAIR_SRC,
-                ensure_row_contiguous=False,
-                compile_options={"math_mode": "safe"},
-            )
-        )
-    divisor = _SCONV_PAIR_DIVISOR.get(4)
-    if divisor is None:
-        divisor = mx.array(math.sqrt(4 + 1), mx.float32)
-        _SCONV_PAIR_DIVISOR[4] = divisor
-    ko, vo, kn, vn = _SCONV_PAIR_KERNEL[0](
-        inputs=[k, v, ks, vs, kw, vw, divisor],
-        template=[("T", k.dtype)],
-        grid=(2 * width, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[k.shape, v.shape, (1, 3, width), (1, 3, width)],
-        output_dtypes=[k.dtype, v.dtype, mx.float32, mx.float32],
-    )
+    if ks is None:
+        ks = mx.zeros((batch, 3, width), mx.float32)
+    if vs is None:
+        vs = mx.zeros((batch, 3, width), mx.float32)
+    ko, vo, kn, vn = sconv_pair_state(k, v, ks, vs, kw, vw)
     conv[ksc.conv_idx] = kn
     conv[vsc.conv_idx] = vn
     return ko, vo
@@ -1419,6 +1339,57 @@ _TOPK_SRC = r"""
     }
 """
 _TOPK_KERNEL = []
+_TOPK_LOGITS_SRC = r"""
+    uint lane = thread_position_in_threadgroup.x;
+    uint row = threadgroup_position_in_grid.y;
+    constexpr int PER = (E + 31) / 32;
+    float sc[PER];
+    float sel[PER];
+    bool taken[PER];
+    for (int t = 0; t < PER; ++t) {
+        int j = (int)lane + t * 32;
+        taken[t] = j >= E;
+        if (j < E) {
+            float l = float(logits[(size_t)row * E + j]);
+            float y = 1.0f / (1.0f + metal::exp(metal::abs(l)));
+            sc[t] = (l < 0.0f) ? y : (1.0f - y);
+            sel[t] = sc[t] + float(bias[j]);
+        } else {
+            sc[t] = 0.0f;
+            sel[t] = -INFINITY;
+        }
+    }
+    float wv[K];
+    uint wi[K];
+    float total = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int bt = -1;
+        for (int t = 0; t < PER; ++t) {
+            if (!taken[t] && (bt < 0 || sel[t] > best)) {
+                best = sel[t];
+                bt = t;
+            }
+        }
+        float g = simd_max(bt >= 0 ? best : -INFINITY);
+        uint cand = (bt >= 0 && best == g) ? (uint)((int)lane + bt * 32) : 0xFFFFFFFFu;
+        uint win = simd_min(cand);
+        float w = simd_shuffle(bt >= 0 ? sc[bt] : 0.0f, (ushort)(win & 31u));
+        if (bt >= 0 && cand == win) taken[bt] = true;
+        wi[k] = win;
+        wv[k] = w;
+        total = total + w;
+    }
+    if (lane == 0) {
+        float denom = total + 1e-20f;
+        float rs = scale[0];
+        for (int k = 0; k < K; ++k) {
+            idx[(size_t)row * K + k] = wi[k];
+            wts[(size_t)row * K + k] = wv[k] / denom * rs;
+        }
+    }
+"""
+_TOPK_LOGITS_KERNEL = []
 _ROUTE_SCALE = {}
 
 
@@ -1455,8 +1426,43 @@ def _topk_route(scores, bias, scale, top_k):
     return idx, wts
 
 
+def _topk_route_logits(logits, bias, scale, top_k):
+    """Sigmoid(logits) + bias top-k routing and renormalization in one launch."""
+    if not _TOPK_LOGITS_KERNEL:
+        _TOPK_LOGITS_KERNEL.append(
+            mx.fast.metal_kernel(
+                name="inkling2_route_topk_logits",
+                input_names=["logits", "bias", "scale"],
+                output_names=["idx", "wts"],
+                source=_TOPK_LOGITS_SRC,
+            )
+        )
+    shape = (*logits.shape[:-1], top_k)
+    idx, wts = _TOPK_LOGITS_KERNEL[0](
+        inputs=[logits, bias, scale],
+        template=[("E", logits.shape[-1]), ("K", top_k)],
+        grid=(32, max(1, logits.size // logits.shape[-1]), 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[shape, shape],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
+    return idx, wts
+
+
 _MOE_VISIT = {}
 _MOE_VISIT_KEYS = ("weight", "scales", "biases")
+_MOE_LHS_INDICES = {}
+
+
+def _moe_lhs_indices(top_k):
+    pair = _MOE_LHS_INDICES.get(top_k)
+    if pair is None:
+        lhs_zero = mx.zeros((1, 1, top_k), dtype=mx.uint32)
+        lhs_seq = mx.arange(top_k, dtype=mx.uint32).reshape(1, 1, top_k)
+        mx.eval(lhs_zero, lhs_seq)
+        pair = (lhs_zero, lhs_seq)
+        _MOE_LHS_INDICES[top_k] = pair
+    return pair
 
 
 def _moe_visit_fn(key):
@@ -1473,45 +1479,62 @@ def _moe_visit_fn(key):
         quants,
         split,
         topk,
+        topk_logits,
+        has_norm,
     ) = key
 
-    def run(hidden, norm_w, gate_w, bias, scale, *arrays):
+    def run(hidden, gate_w, bias, scale, lhs_zero, lhs_seq, *arrays):
         pos = 0
+        norm_w = None
+        if has_norm:
+            norm_w = arrays[0]
+            pos = 1
         projs = []
-        for group_size, bits, mode, has_b in quants:
+        for group_size, bits, mode, has_b, has_gs in quants:
             w, s = arrays[pos], arrays[pos + 1]
-            b = arrays[pos + 2] if has_b else None
-            pos += 3 if has_b else 2
-            projs.append((w, s, b, group_size, bits, mode))
+            pos += 2
+            b = arrays[pos] if has_b else None
+            if has_b:
+                pos += 1
+            gs = arrays[pos] if has_gs else None
+            if has_gs:
+                pos += 1
+            projs.append((w, s, b, gs, group_size, bits, mode))
 
-        def project(value, idx, p):
-            w, s, b, group_size, bits, mode = p
+        def project(value, lhs_idx, idx, p):
+            w, s, b, gs, group_size, bits, mode = p
             return mx.gather_qmm(
                 value,
                 w,
                 s,
                 b,
+                lhs_indices=lhs_idx,
                 rhs_indices=idx,
                 transpose=True,
                 group_size=group_size,
                 bits=bits,
                 mode=mode,
+                global_scale=gs,
                 sorted_indices=False,
             )
 
-        x = mx.fast.rms_norm(hidden, norm_w, eps).astype(dtype)
-        scores = mx.sigmoid(x.astype(mx.float32) @ gate_w.astype(mx.float32).T)
-        if topk:
+        x = mx.fast.rms_norm(hidden, norm_w, eps).astype(dtype) if has_norm else hidden
+        logits = x.astype(mx.float32) @ gate_w.astype(mx.float32).T
+        if topk and topk_logits:
+            indices, weights = _topk_route_logits(logits, bias, scale, top_k)
+        elif topk:
+            scores = mx.sigmoid(logits)
             indices, weights = _topk_route(scores, bias, scale, top_k)
         else:
+            scores = mx.sigmoid(logits)
             indices = mx.argpartition(-(scores + bias), top_k - 1, axis=-1)[..., :top_k]
             weights = mx.take_along_axis(scores, indices, axis=-1)
             weights = (
                 weights / (weights.sum(axis=-1, keepdims=True) + 1e-20) * route_scale
             )
         xe = mx.expand_dims(x, (-2, -3))
-        up = project(xe, indices, projs[1])
-        gate = project(xe, indices, projs[0])
+        up = project(xe, lhs_zero, indices, projs[1])
+        gate = project(xe, lhs_zero, indices, projs[0])
         down = projs[2]
         gf, uf = gate.astype(mx.float32), up.astype(mx.float32)
         act = (
@@ -1521,7 +1544,7 @@ def _moe_visit_fn(key):
             * mx.tanh(uf / up_cap)
             * up_cap
         ).astype(gate.dtype)
-        out = project(act, indices, down).squeeze(-2)
+        out = project(act, lhs_seq, indices, down).squeeze(-2)
         if split:
             return out, weights
         return (
@@ -1535,27 +1558,44 @@ def _moe_visit_fn(key):
 
 class ShortConvolution(InklingShortConvolution):
     def fused(self, x, cache, mask, residual, mode):
-        """Decode kernel with the decoder's residual add folded in; None when the
-        stock kernel path would not run. mode 1: fp32 out = conv (+ residual);
-        mode 2: model-dtype out = residual + conv. Same roundings as the glue."""
+        """Kernel with the decoder's residual add and state update folded in.
+
+        mode 1: fp32 out = conv (+ residual); mode 2: model-dtype out = residual + conv.
+        """
         if not (
             FAST_DECODE
             and FAST_SCONV_RES
             and not self.training
             and x.ndim == 3
-            and x.dtype == mx.bfloat16
             and self.kernel_size == 4
+            and (
+                residual is None
+                or (residual.shape == x.shape and residual.dtype in _ATTN_RES_DTYPES)
+            )
+            and _gpu_ok()
+        ):
+            return None
+        speculating = cache is not None and getattr(cache, "is_speculating", False)
+        if (
+            cache is not None
+            and mask is None
+            and not speculating
+            and x.dtype in _ATTN_RES_DTYPES
+            and (x.shape[1] <= 8 or FAST_PREFILL_SCONV)
+        ):
+            state = cache[self.conv_idx]
+            if state is None:
+                state = mx.zeros((x.shape[0], self.kernel_size - 1, x.shape[-1]))
+            out, ns = short_convolution_state_residual(
+                state, self["conv"]["weight"], x, self.kernel_size, residual, mode
+            )
+            cache[self.conv_idx] = ns
+            return out
+        if not (
+            x.dtype == mx.bfloat16
             and x.shape[0] <= 4
             and x.shape[1] <= 8
             and x.shape[-1] % 128 == 0
-            and (
-                residual is None
-                or (
-                    residual.shape == x.shape
-                    and residual.dtype in (mx.float32, mx.bfloat16, mx.float16)
-                )
-            )
-            and _gpu_ok()
         ):
             return None
         state = cache[self.conv_idx] if cache is not None else None
@@ -1573,6 +1613,24 @@ class ShortConvolution(InklingShortConvolution):
         state = cache[self.conv_idx] if cache is not None else None
         if state is None:
             state = mx.zeros((x.shape[0], self.kernel_size - 1, x.shape[-1]))
+        speculating = cache is not None and getattr(cache, "is_speculating", False)
+        if (
+            FAST_DECODE
+            and FAST_PREFILL_SCONV
+            and not self.training
+            and cache is not None
+            and mask is None
+            and not speculating
+            and self.kernel_size == 4
+            and x.ndim == 3
+            and x.dtype in _ATTN_RES_DTYPES
+            and _gpu_ok()
+        ):
+            out, ns = short_convolution_state_residual(
+                state, self["conv"]["weight"], x, self.kernel_size, None, 0
+            )
+            cache[self.conv_idx] = ns
+            return out
         if (
             not self.training
             and x.dtype == mx.bfloat16
@@ -1611,10 +1669,11 @@ class DynamicShortConvolution(nn.Module):
             config.hidden_size, num_heads * self.kernel_size, bias=False
         )
 
-    def __call__(self, x, dynamic_input, cache=None, mask=None):
+    def __call__(self, x, dynamic_input, cache=None, mask=None, dyn=None):
         b, length, channels = x.shape
         k = self.kernel_size
-        dyn = self["weight_proj"](dynamic_input)
+        if dyn is None:
+            dyn = self["weight_proj"](dynamic_input)
         if _dyn_conv_ok(self, x, dyn, cache, mask):
             return _dyn_conv_fast(self, x, dyn, cache)
         xf = x.astype(mx.float32)
@@ -1776,39 +1835,310 @@ class Attention(nn.Module):
         weight = mx.pad(projection.weight, ((start, width - start), (0, 0)))
         return (x @ weight.T)[..., start : start + width]
 
+    def _one_row_projections(self, x, key_input, value_input):
+        """Stack 1-row affine QMV projections into single quantized_matmul launches."""
+        if not (
+            FAST_DECODE
+            and FAST_ATTN_STACK
+            and not self.training
+            and self.sharding_group is None
+            and x.shape[0] == 1
+            and x.shape[1] == 1
+            and _gpu_ok()
+        ):
+            return None
+        q_proj = self["q_proj"]
+        r_proj = self["r_proj"]
+        gate_proj = self["gate_proj"]
+        sink_proj = self["sink_proj"]
+        k_proj = self["k_proj"]
+        v_proj = self["v_proj"]
+        if self.is_sliding:
+            projs = (q_proj, r_proj, gate_proj, sink_proj, k_proj, v_proj)
+        else:
+            k_wp = self["k_sconv"].get("weight_proj")
+            v_wp = self["v_sconv"].get("weight_proj")
+            if k_wp is None or v_wp is None:
+                return None
+            projs = (
+                q_proj,
+                r_proj,
+                gate_proj,
+                sink_proj,
+                k_proj,
+                k_wp,
+                v_proj,
+                v_wp,
+            )
+        first = projs[0]
+        if type(first) is not nn.QuantizedLinear:
+            return None
+        group_size, bits, mode = first.group_size, first.bits, first.mode
+        if mode != "affine":
+            return None
+        sources = []
+        for p in projs:
+            if (
+                type(p) is not nn.QuantizedLinear
+                or "bias" in p
+                or p.get("biases") is None
+                or p.group_size != group_size
+                or p.bits != bits
+                or p.mode != mode
+                or p["weight"].shape[0] % 8 != 0
+            ):
+                return None
+            sources.extend((p["weight"], p["scales"], p["biases"]))
+        sources = tuple(sources)
+        cached = vars(self).get("_proj_stack_cache")
+        if (
+            cached is None
+            or len(cached[0]) != len(sources)
+            or any(a is not b for a, b in zip(cached[0], sources))
+        ):
+            if self.is_sliding:
+                w_all = mx.concatenate([p["weight"] for p in projs], axis=0)
+                s_all = mx.concatenate([p["scales"] for p in projs], axis=0)
+                b_all = mx.concatenate([p["biases"] for p in projs], axis=0)
+                dims = tuple(p["weight"].shape[0] for p in projs)
+                qrgs_rows = sum(dims[:4])
+                w_qrgs = w_all[:qrgs_rows]
+                s_qrgs = s_all[:qrgs_rows]
+                b_qrgs = b_all[:qrgs_rows]
+                mx.eval(w_all, s_all, b_all, w_qrgs, s_qrgs, b_qrgs)
+                cached = (sources, w_all, s_all, b_all, dims, w_qrgs, s_qrgs, b_qrgs)
+            else:
+                groups = []
+                for grp in (projs[:4], projs[4:6], projs[6:8]):
+                    w = mx.concatenate([p["weight"] for p in grp], axis=0)
+                    s = mx.concatenate([p["scales"] for p in grp], axis=0)
+                    b = mx.concatenate([p["biases"] for p in grp], axis=0)
+                    dims = tuple(p["weight"].shape[0] for p in grp)
+                    mx.eval(w, s, b)
+                    groups.append((w, s, b, dims))
+                cached = (sources, *groups)
+            object.__setattr__(self, "_proj_stack_cache", cached)
+        if self.is_sliding:
+            _, w_all, s_all, b_all, dims, w_qrgs, s_qrgs, b_qrgs = cached
+            if key_input is None and value_input is None:
+                flat = mx.quantized_matmul(
+                    x,
+                    w_all,
+                    s_all,
+                    b_all,
+                    transpose=True,
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                ).reshape(-1)
+                d0, d1, d2, d3, d4, d5 = dims
+                o0 = d0
+                o1 = o0 + d1
+                o2 = o1 + d2
+                o3 = o2 + d3
+                o4 = o3 + d4
+                return (
+                    flat[:o0].reshape(1, 1, d0),
+                    flat[o0:o1].reshape(1, 1, d1),
+                    flat[o1:o2].reshape(1, 1, d2),
+                    flat[o2:o3].reshape(1, 1, d3),
+                    flat[o3:o4].reshape(1, 1, d4),
+                    flat[o4 : o4 + d5].reshape(1, 1, d5),
+                    None,
+                    None,
+                )
+            flat = mx.quantized_matmul(
+                x,
+                w_qrgs,
+                s_qrgs,
+                b_qrgs,
+                transpose=True,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+            ).reshape(-1)
+            d0, d1, d2, d3 = dims[:4]
+            o0 = d0
+            o1 = o0 + d1
+            o2 = o1 + d2
+            k = k_proj(x if key_input is None else key_input)
+            v = v_proj(x if value_input is None else value_input)
+            return (
+                flat[:o0].reshape(1, 1, d0),
+                flat[o0:o1].reshape(1, 1, d1),
+                flat[o1:o2].reshape(1, 1, d2),
+                flat[o2 : o2 + d3].reshape(1, 1, d3),
+                k,
+                v,
+                None,
+                None,
+            )
+        _, (wq, sq, bq, dq), (wk, sk, bk, dk), (wv, sv, bv, dv) = cached
+        ki = x if key_input is None else key_input
+        vi = x if value_input is None else value_input
+        fq = mx.quantized_matmul(
+            x,
+            wq,
+            sq,
+            bq,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        ).reshape(-1)
+        fk = mx.quantized_matmul(
+            ki,
+            wk,
+            sk,
+            bk,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        ).reshape(-1)
+        fv = mx.quantized_matmul(
+            vi,
+            wv,
+            sv,
+            bv,
+            transpose=True,
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        ).reshape(-1)
+        d0, d1, d2, d3 = dq
+        o0 = d0
+        o1 = o0 + d1
+        o2 = o1 + d2
+        return (
+            fq[:o0].reshape(1, 1, d0),
+            fq[o0:o1].reshape(1, 1, d1),
+            fq[o1:o2].reshape(1, 1, d2),
+            fq[o2 : o2 + d3].reshape(1, 1, d3),
+            fk[: dk[0]].reshape(1, 1, dk[0]),
+            fv[: dv[0]].reshape(1, 1, dv[0]),
+            fk[dk[0] : dk[0] + dk[1]].reshape(1, 1, dk[1]),
+            fv[dv[0] : dv[0] + dv[1]].reshape(1, 1, dv[1]),
+        )
+
     def __call__(self, x, key_input=None, value_input=None, cache=None, conv_mask=None):
         b, length, _ = x.shape
         cfg = self.config
         kv, conv = cache if cache is not None else (None, None)
+        proj = self._one_row_projections(x, key_input, value_input)
         key_input = x if key_input is None else key_input
         value_input = x if value_input is None else value_input
-        k = self._project(self["k_proj"], key_input)
-        v = self._project(self["v_proj"], value_input)
-        if self.is_sliding:
-            pair = _sconv_pair(self, k, v, conv, conv_mask)
-            if pair is None:
-                k = self["k_sconv"](k, conv, conv_mask)
-                v = self["v_sconv"](v, conv, conv_mask)
-            else:
-                k, v = pair
+        if proj is not None:
+            qp, rp, pre_gate, pre_sinks, k, v, kdyn, vdyn = proj
         else:
-            k = self["k_sconv"](k, key_input, conv, conv_mask)
-            v = self["v_sconv"](v, value_input, conv, conv_mask)
-        qp = self._project(self["q_proj"], x)
-        rp = self._project(self["r_proj"], x)
-        post = None
+            k = self._project(self["k_proj"], key_input)
+            v = self._project(self["v_proj"], value_input)
+            qp = self._project(self["q_proj"], x)
+            rp = self._project(self["r_proj"], x)
+            pre_gate = pre_sinks = kdyn = vdyn = None
+        padding = getattr(kv, "left_padding", None)
+        needs_log_scale = not self.is_sliding and cfg.log_scaling_n_floor is not None
+        offset = kv.offset if (needs_log_scale and kv is not None) else 0
+        log_skip = (not needs_log_scale) or (
+            FAST_DECODE
+            and FAST_LOG_SKIP
+            and type(offset) is int
+            and 0 <= offset
+            and offset + length <= cfg.log_scaling_n_floor
+        )
+        fused_qkv = False
+        raw_r = None
+        r = None
         if (
             FAST_DECODE
             and FAST_QKV_NORM
+            and FAST_SCONV_QKV_NORM
             and not self.training
             and cfg.use_value_norm_no_gamma
-            and qp.dtype == x.dtype
+            and b == 1
+            and length == 1
+            and conv is not None
+            and conv_mask is None
+            and not getattr(conv, "is_speculating", False)
+            and 1 <= cfg.d_rel <= 32
+            and qp.dtype in _ATTN_RES_DTYPES
+            and k.dtype == qp.dtype
+            and v.dtype == qp.dtype
+            and rp.dtype == qp.dtype
+            and self["q_scale"].shape == (self.n_heads, self.head_dim)
+            and self["rel_scale"].shape == (self.n_heads, cfg.d_rel)
+            and self["q_scale"].dtype in _ATTN_RES_DTYPES
+            and self["rel_scale"].dtype in _ATTN_RES_DTYPES
+            and _gpu_ok()
         ):
-            post = _qkv_norm_fast(
+            ksc, vsc = self["k_sconv"], self["v_sconv"]
+            width = self.n_kv * self.head_dim
+            ks, vs = conv[ksc.conv_idx], conv[vsc.conv_idx]
+            ks_ok = ks is None or (ks.shape == (1, 3, width) and ks.dtype == mx.float32)
+            vs_ok = vs is None or (vs.shape == (1, 3, width) and vs.dtype == mx.float32)
+            if (
+                self.is_sliding
+                and type(ksc) is ShortConvolution
+                and type(vsc) is ShortConvolution
+                and ksc.kernel_size == 4
+                and vsc.kernel_size == 4
+                and ks_ok
+                and vs_ok
+            ):
+                kw, vw = ksc["conv"]["weight"], vsc["conv"]["weight"]
+                if kw.shape == (width, 4, 1) and vw.shape == (width, 4, 1):
+                    is_dyn = False
+                    fused_qkv = True
+            elif (
+                not self.is_sliding
+                and type(ksc) is DynamicShortConvolution
+                and type(vsc) is DynamicShortConvolution
+                and ksc.kernel_size == 4
+                and vsc.kernel_size == 4
+                and ks_ok
+                and vs_ok
+            ):
+                if kdyn is None:
+                    kdyn = ksc["weight_proj"](key_input)
+                if vdyn is None:
+                    vdyn = vsc["weight_proj"](value_input)
+                kw, vw = ksc["static_weight"], vsc["static_weight"]
+                if (
+                    kw.shape == (4, width)
+                    and vw.shape == (4, width)
+                    and kw.dtype in _ATTN_RES_DTYPES
+                    and vw.dtype in _ATTN_RES_DTYPES
+                    and kdyn.shape == (1, 1, self.n_kv * 4)
+                    and vdyn.shape == (1, 1, self.n_kv * 4)
+                    and kdyn.dtype == qp.dtype
+                    and vdyn.dtype == qp.dtype
+                ):
+                    is_dyn = True
+                    fused_qkv = True
+        if fused_qkv:
+            if ks is None:
+                ks = mx.zeros((1, 3, width), mx.float32)
+            if vs is None:
+                vs = mx.zeros((1, 3, width), mx.float32)
+            can_raw = (
+                FAST_MASK
+                and padding is None
+                and FAST_MASK_RAW
+                and log_skip
+                and self["rel_proj"].dtype in _ATTN_RES_DTYPES
+                and self["rel_proj"].shape == (cfg.d_rel, self.rel_extent)
+            )
+            q, k, v, r, kn, vn = sconv_qkv_norm_one(
                 qp,
                 k,
                 v,
                 rp,
+                ks,
+                vs,
+                kw,
+                vw,
+                kdyn,
+                vdyn,
                 self["q_scale"],
                 self["rel_scale"],
                 self.n_heads,
@@ -1818,66 +2148,118 @@ class Attention(nn.Module):
                 cfg.qk_l2_clip_threshold,
                 cfg.rel_l2_clip_threshold,
                 cfg.rms_norm_eps,
+                is_dyn,
+                not can_raw,
             )
-        raw_r = None
-        if post is not None:
-            q, k, v, r = post
-            if FAST_MASK_RAW:
+            conv[ksc.conv_idx] = kn
+            conv[vsc.conv_idx] = vn
+            if can_raw:
                 raw_r = rp.reshape(b, length, self.n_heads, cfg.d_rel)
-            q = q.reshape(b, length, self.n_heads, self.head_dim)
-            k = k.reshape(b, length, self.n_kv, self.head_dim)
-            v = v.reshape(b, length, self.n_kv, self.head_dim)
-            r = r.reshape(b, length, self.n_heads, cfg.d_rel)
+            elif not log_skip:
+                q_tmp = q.reshape(b, length, self.n_heads, self.head_dim)
+                if _fast_glue(x) and q_tmp.dtype == x.dtype and r.dtype == x.dtype:
+                    q_tmp, r = _log_scale(
+                        q_tmp,
+                        r,
+                        mx.array(offset),
+                        cfg.log_scaling_alpha,
+                        cfg.log_scaling_n_floor,
+                    )
+                else:
+                    positions = mx.arange(length) + mx.array(offset)[..., None] + 1
+                    tau = 1 + cfg.log_scaling_alpha * mx.log(
+                        mx.maximum(positions / cfg.log_scaling_n_floor, 1)
+                    )
+                    q_tmp = (q_tmp.astype(mx.float32) * tau[..., None, None]).astype(
+                        x.dtype
+                    )
+                    r = (r.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
+                q = q_tmp.transpose(0, 2, 1, 3)
         else:
-            q = l2_clip(
-                qp.reshape(b, length, self.n_heads, self.head_dim),
-                cfg.qk_l2_clip_threshold,
-                self.q_scale,
-            )
-            k = l2_clip(
-                k.reshape(b, length, self.n_kv, self.head_dim),
-                cfg.qk_l2_clip_threshold,
-            )
-            v = v.reshape(b, length, self.n_kv, self.head_dim)
-            if cfg.use_value_norm_no_gamma:
-                v = mx.fast.rms_norm(
-                    v.astype(mx.float32), None, cfg.rms_norm_eps
-                ).astype(x.dtype)
-            r = l2_clip(
-                rp.reshape(b, length, self.n_heads, cfg.d_rel),
-                cfg.rel_l2_clip_threshold,
-                self.rel_scale,
-            )
-        if not self.is_sliding and cfg.log_scaling_n_floor is not None:
-            offset = kv.offset if kv is not None else 0
+            if self.is_sliding:
+                pair = _sconv_pair(self, k, v, conv, conv_mask)
+                if pair is None:
+                    k = self["k_sconv"](k, conv, conv_mask)
+                    v = self["v_sconv"](v, conv, conv_mask)
+                else:
+                    k, v = pair
+            else:
+                k = self["k_sconv"](k, key_input, conv, conv_mask, dyn=kdyn)
+                v = self["v_sconv"](v, value_input, conv, conv_mask, dyn=vdyn)
+            post = None
             if (
                 FAST_DECODE
-                and FAST_LOG_SKIP
-                and type(offset) is int
-                and 0 <= offset
-                and offset + length <= cfg.log_scaling_n_floor
+                and FAST_QKV_NORM
+                and not self.training
+                and cfg.use_value_norm_no_gamma
+                and qp.dtype == x.dtype
             ):
-                # Every position p <= floor: max(p / floor, 1) == 1, log == 0,
-                # tau == 1 exactly, so q and r are unchanged bit for bit.
-                pass
-            elif _fast_glue(x) and q.dtype == x.dtype and r.dtype == x.dtype:
-                raw_r = None
-                q, r = _log_scale(
-                    q,
-                    r,
-                    mx.array(offset),
-                    cfg.log_scaling_alpha,
-                    cfg.log_scaling_n_floor,
+                post = _qkv_norm_fast(
+                    qp,
+                    k,
+                    v,
+                    rp,
+                    self["q_scale"],
+                    self["rel_scale"],
+                    self.n_heads,
+                    self.n_kv,
+                    self.head_dim,
+                    cfg.d_rel,
+                    cfg.qk_l2_clip_threshold,
+                    cfg.rel_l2_clip_threshold,
+                    cfg.rms_norm_eps,
                 )
+            if post is not None:
+                q, k, v, r = post
+                if FAST_MASK_RAW:
+                    raw_r = rp.reshape(b, length, self.n_heads, cfg.d_rel)
+                q = q.reshape(b, length, self.n_heads, self.head_dim)
+                k = k.reshape(b, length, self.n_kv, self.head_dim)
+                v = v.reshape(b, length, self.n_kv, self.head_dim)
+                r = r.reshape(b, length, self.n_heads, cfg.d_rel)
             else:
-                raw_r = None
-                positions = mx.arange(length) + mx.array(offset)[..., None] + 1
-                tau = 1 + cfg.log_scaling_alpha * mx.log(
-                    mx.maximum(positions / cfg.log_scaling_n_floor, 1)
+                q = l2_clip(
+                    qp.reshape(b, length, self.n_heads, self.head_dim),
+                    cfg.qk_l2_clip_threshold,
+                    self.q_scale,
                 )
-                q = (q.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
-                r = (r.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
-        q, k, v = (a.transpose(0, 2, 1, 3) for a in (q, k, v))
+                k = l2_clip(
+                    k.reshape(b, length, self.n_kv, self.head_dim),
+                    cfg.qk_l2_clip_threshold,
+                )
+                v = v.reshape(b, length, self.n_kv, self.head_dim)
+                if cfg.use_value_norm_no_gamma:
+                    v = mx.fast.rms_norm(
+                        v.astype(mx.float32), None, cfg.rms_norm_eps
+                    ).astype(x.dtype)
+                r = l2_clip(
+                    rp.reshape(b, length, self.n_heads, cfg.d_rel),
+                    cfg.rel_l2_clip_threshold,
+                    self.rel_scale,
+                )
+            if needs_log_scale:
+                if log_skip:
+                    # Every position p <= floor: max(p / floor, 1) == 1, log == 0,
+                    # tau == 1 exactly, so q and r are unchanged bit for bit.
+                    pass
+                elif _fast_glue(x) and q.dtype == x.dtype and r.dtype == x.dtype:
+                    raw_r = None
+                    q, r = _log_scale(
+                        q,
+                        r,
+                        mx.array(offset),
+                        cfg.log_scaling_alpha,
+                        cfg.log_scaling_n_floor,
+                    )
+                else:
+                    raw_r = None
+                    positions = mx.arange(length) + mx.array(offset)[..., None] + 1
+                    tau = 1 + cfg.log_scaling_alpha * mx.log(
+                        mx.maximum(positions / cfg.log_scaling_n_floor, 1)
+                    )
+                    q = (q.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
+                    r = (r.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
+            q, k, v = (a.transpose(0, 2, 1, 3) for a in (q, k, v))
         fast = FAST_DECODE and length == 1 and b == 1
         fold = (
             FAST_DECODE
@@ -2031,7 +2413,6 @@ class Attention(nn.Module):
                     kv.values = kv.values[..., -kv.max_size :, :]
                     kv._idx = kv.max_size
         size = k.shape[2] - (1 if slot else 0)
-        padding = getattr(kv, "left_padding", None)
         kref = k[..., :size, :] if slot else k
         proj = self["rel_proj"].astype(x.dtype)
         mask = None
@@ -2047,13 +2428,15 @@ class Attention(nn.Module):
                     self.rel_extent,
                     roll,
                 )
-            if mask is None:
+            if mask is None and r is not None:
                 mask = _row_mask_fast(
                     r, proj, kref, size, self.sliding, self.rel_extent, roll
                 )
             if mask is not None:
                 roll = 0
-        sinks = None
+        if mask is None and r is None:
+            r = l2_clip(raw_r, cfg.rel_l2_clip_threshold, self.rel_scale)
+        mask_has_sink = False
         if (
             mask is None
             and padding is None
@@ -2061,10 +2444,9 @@ class Attention(nn.Module):
             and length > 8
             and self.sharding_group is None
         ):
-            sinks = self["sink_proj"](x)
+            sinks = pre_sinks if pre_sinks is not None else self["sink_proj"](x)
             mask = _mask_with_sink(r, proj, kref, self.sliding, self.rel_extent, sinks)
-            if mask is None:
-                sinks = None
+            mask_has_sink = mask is not None
         if mask is None:
             mask = banded_additive_mask(
                 r,
@@ -2079,7 +2461,7 @@ class Attention(nn.Module):
         # A query-dependent sink is represented by a zero K/V and its own logit.
         # Keep this tiny projection's original width: splitting its 48 output
         # rows changes the prefill GEMM reduction and hence BF16 rounding.
-        if sinks is not None:
+        if mask_has_sink:
             # The mask already ends with the sink column.
             if not slot:
                 k = mx.concatenate(
@@ -2091,10 +2473,10 @@ class Attention(nn.Module):
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.head_dim**-0.5, mask=mask
             )
-            return self._finish(out, x, b, length)
+            return self._finish(out, x, b, length, gate=pre_gate)
         if roll:
             mask = mx.roll(mask, roll, axis=-1)
-        sinks = self["sink_proj"](x)
+        sinks = pre_sinks if pre_sinks is not None else self["sink_proj"](x)
         if self.sharding_group is not None:
             sinks = sinks[..., self.head_start : self.head_start + self.n_heads]
         if fast and FAST_SINK:
@@ -2102,7 +2484,7 @@ class Attention(nn.Module):
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.head_dim**-0.5, mask=mask, sinks=sinks.reshape(-1)
             )
-            return self._finish(out, x, b, length)
+            return self._finish(out, x, b, length, gate=pre_gate)
         if fold and mask.shape == (b, q.shape[1], length, k.shape[2]):
             # Fold query rows into heads: folded head h*L+i is query row i of head
             # h, which maps to the same KV head under GQA; one sink per folded head.
@@ -2114,14 +2496,14 @@ class Attention(nn.Module):
                 qf, k, v, scale=self.head_dim**-0.5, mask=mf, sinks=sf
             )
             out = out.reshape(b, heads, length, self.head_dim)
-            return self._finish(out, x, b, length)
+            return self._finish(out, x, b, length, gate=pre_gate)
         sinks = sinks.transpose(0, 2, 1)[..., None]
         mask = mx.concatenate([mask, sinks], axis=-1)
         if slot:
             out = mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=self.head_dim**-0.5, mask=mask
             )
-            return self._finish(out, x, b, length)
+            return self._finish(out, x, b, length, gate=pre_gate)
         k = mx.concatenate(
             [k, mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)], axis=2
         )
@@ -2131,12 +2513,17 @@ class Attention(nn.Module):
         out = mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.head_dim**-0.5, mask=mask
         )
-        return self._finish(out, x, b, length)
+        return self._finish(out, x, b, length, gate=pre_gate)
 
-    def _finish(self, out, x, b, length):
-        out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
-        gate = self._project(self["gate_proj"], x)
-        if _fast_glue(x) and not self.training and out.dtype == x.dtype:
+    def _finish(self, out, x, b, length, gate=None):
+        out = (
+            out.reshape(b, 1, -1)
+            if length == 1
+            else out.transpose(0, 2, 1, 3).reshape(b, length, -1)
+        )
+        if gate is None:
+            gate = self._project(self["gate_proj"], x)
+        if FAST_DECODE and FAST_GLUE and not self.training and out.dtype == x.dtype:
             out = _output_gate(out, gate)
         else:
             out = (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(
@@ -2198,7 +2585,8 @@ class SparseMoE(nn.Module):
             and not self.training
             and self.sharding_group is None
             and hidden.ndim == 3
-            and hidden.shape[0] * hidden.shape[1] == 1
+            and hidden.shape[0] == 1
+            and hidden.shape[1] == 1
             and _gpu_ok()
         ):
             return None
@@ -2213,6 +2601,9 @@ class SparseMoE(nn.Module):
             bool(FAST_GATE),
             bool(FAST_NORM_F32),
             bool(FAST_TOPK),
+            bool(FAST_TOPK_LOGITS),
+            bool(FAST_NVFP4_VISIT),
+            norm is not None,
         )
         plan = plans.get(pkey)
         if plan is not None:
@@ -2233,7 +2624,7 @@ class SparseMoE(nn.Module):
     def _visit_plan(self, hidden, norm, dtype, split):
         sm = self.get("switch_mlp")
         if not (
-            type(norm) is nn.RMSNorm
+            (norm is None or type(norm) is nn.RMSNorm)
             and type(sm) is SwitchGLU
             and type(sm.get("activation")) is SoftcappedSwiGLU
         ):
@@ -2242,22 +2633,59 @@ class SparseMoE(nn.Module):
         checks = [(self, "switch_mlp", sm), (sm, "activation", act)]
         quants = []
         arrays = []
+        if norm is not None:
+            norm_w = _norm_weight(norm, hidden)
+            if norm_w is None:
+                norm_w = norm["weight"]
+            checks.append((norm, "weight", norm["weight"]))
+            arrays.append(norm_w)
+            norm_eps = norm.eps
+        else:
+            norm_eps = 0.0
         for pname in ("gate_proj", "up_proj", "down_proj"):
             proj = sm.get(pname)
-            if type(proj) is not QuantizedSwitchLinear or any(
-                name not in _MOE_VISIT_KEYS for name in proj
+            is_scaled = type(proj) is ScaledQuantizedSwitchLinear
+            if is_scaled and not FAST_NVFP4_VISIT:
+                return None
+            if (
+                (not is_scaled and type(proj) is not QuantizedSwitchLinear)
+                or "bias" in proj
+                or "pre_quant_scale" in proj
+                or getattr(proj, "_quantize_activations", False)
             ):
                 return None
-            w, s, b = proj["weight"], proj["scales"], proj.get("biases")
-            checks += [
-                (sm, pname, proj),
-                (proj, "weight", w),
-                (proj, "scales", s),
-                (proj, "biases", b),
-                (proj, "bias", None),
-            ]
-            quants.append((proj.group_size, proj.bits, proj.mode, b is not None))
-            arrays += [w, s] if b is None else [w, s, b]
+            if is_scaled:
+                gs = proj.qmm_global_scale()
+                if gs is None or proj.get("biases") is not None:
+                    return None
+                allowed = ("weight", "scales", proj._scale_name)
+                if any(name not in allowed for name in proj):
+                    return None
+                w, s, b = proj["weight"], proj["scales"], None
+                checks += [
+                    (sm, pname, proj),
+                    (proj, "weight", w),
+                    (proj, "scales", s),
+                    (proj, "biases", None),
+                    (proj, proj._scale_name, proj.global_scale),
+                ]
+                quants.append((proj.group_size, proj.bits, proj.mode, False, True))
+                arrays += [w, s, gs]
+            else:
+                if any(name not in _MOE_VISIT_KEYS for name in proj):
+                    return None
+                w, s, b = proj["weight"], proj["scales"], proj.get("biases")
+                checks += [
+                    (sm, pname, proj),
+                    (proj, "weight", w),
+                    (proj, "scales", s),
+                    (proj, "biases", b),
+                    (proj, "bias", None),
+                ]
+                quants.append(
+                    (proj.group_size, proj.bits, proj.mode, b is not None, False)
+                )
+                arrays += [w, s] if b is None else [w, s, b]
         bias = self["e_score_correction_bias"]
         rows = self["gate_weight"].shape[0]
         topk = bool(
@@ -2268,7 +2696,7 @@ class SparseMoE(nn.Module):
             and bias.dtype in _ATTN_RES_DTYPES
         )
         key = (
-            norm.eps,
+            norm_eps,
             dtype,
             self.top_k,
             self.route_scale,
@@ -2277,26 +2705,32 @@ class SparseMoE(nn.Module):
             tuple(quants),
             bool(split),
             topk,
+            bool(FAST_TOPK_LOGITS),
+            norm is not None,
         )
-        norm_w = _norm_weight(norm, hidden)
-        if norm_w is None:
-            norm_w = norm["weight"]
         gate = self._gate_f32() if FAST_GATE else self["gate_weight"]
         checks += [
-            (norm, "weight", norm["weight"]),
             (self, "gate_weight", self["gate_weight"]),
             (self, "e_score_correction_bias", bias),
         ]
+        lhs_zero, lhs_seq = _moe_lhs_indices(self.top_k)
         return (
             norm,
             tuple(checks),
             _moe_visit_fn(key),
-            (norm_w, gate, bias, _route_scale_array(self.route_scale), *arrays),
+            (
+                gate,
+                bias,
+                _route_scale_array(self.route_scale),
+                lhs_zero,
+                lhs_seq,
+                *arrays,
+            ),
         )
 
     def _route_rows(self, x):
-        """Check rows: the same compiled router matmul + sigmoid as _route, then
-        the top-k Metal kernel per row; None when not applicable."""
+        """Check rows: compiled router matmul, then Metal top-k kernel per row;
+        None when not applicable."""
         bias = self["e_score_correction_bias"]
         rows = self["gate_weight"].shape[0]
         if not (
@@ -2305,7 +2739,7 @@ class SparseMoE(nn.Module):
             and FAST_TOPK_ROWS
             and not self.training
             and x.ndim == 3
-            and 1 < x.shape[0] * x.shape[1] <= 8
+            and 1 <= x.shape[0] * x.shape[1] <= 8
             and 1 <= self.top_k <= min(rows, 32)
             and rows <= 4096
             and bias.shape == (rows,)
@@ -2314,6 +2748,13 @@ class SparseMoE(nn.Module):
         ):
             return None
         gate = self._gate_f32() if FAST_GATE else self.gate_weight
+        if FAST_TOPK_LOGITS:
+            return _topk_route_logits(
+                _route_logits(x, gate),
+                bias,
+                _route_scale_array(self.route_scale),
+                self.top_k,
+            )
         scores = _route_scores(x, gate)
         return _topk_route(
             scores, bias, _route_scale_array(self.route_scale), self.top_k
@@ -2463,7 +2904,8 @@ class DecoderLayer(nn.Module):
         )
 
     def _controller_stack(self, names):
-        # Stacked controller weights, rebuilt only when the weights change.
+        # Stacked controller weights (and contiguous transposed copies), rebuilt
+        # only when the weights change.
         controllers = self["controllers"]
         ctrls = [controllers[n] for n in names]
         sources = []
@@ -2489,10 +2931,47 @@ class DecoderLayer(nn.Module):
                     for c in ctrls
                 ]
             )
-            mx.eval(down, gates)
-            cached = (sources, down, gates)
+            down_t = mx.contiguous(down.swapaxes(-1, -2))
+            gates_t = mx.contiguous(gates.swapaxes(-1, -2))
+            mx.eval(down, gates, down_t, gates_t)
+            cached = (sources, down, gates, down_t, gates_t)
             stacks[names] = cached
-        return cached[1], cached[2]
+        return cached[1], cached[2], cached[3], cached[4]
+
+    def _attn_norm_weight(self, stack_three):
+        """Cached FP32 input layernorm weight(s): (D,) for single or (3, D) stacked."""
+        norms = (
+            (self["input_layernorm"],) * 3
+            if self.is_sliding and stack_three
+            else (
+                (self["input_layernorm"],)
+                if self.is_sliding
+                else (
+                    self["q_input_layernorm"],
+                    self["k_input_layernorm"],
+                    self["v_input_layernorm"],
+                )
+            )
+        )
+        sources = tuple(n["weight"] for n in norms)
+        cache_dict = vars(self).get("_attn_norm_cache")
+        if cache_dict is None:
+            cache_dict = {}
+            object.__setattr__(self, "_attn_norm_cache", cache_dict)
+        cached = cache_dict.get(bool(stack_three))
+        if (
+            cached is None
+            or len(cached[0]) != len(sources)
+            or any(a is not b for a, b in zip(cached[0], sources))
+        ):
+            if len(norms) == 1:
+                w = _norm_weight_f32(norms[0])
+            else:
+                w = mx.stack([_norm_weight_f32(n) for n in norms], axis=0)
+                mx.eval(w)
+            cached = (sources, w)
+            cache_dict[bool(stack_three)] = cached
+        return cached[1]
 
     def __call__(self, x, blocks, cache=None, messages=None):
         conv = cache[1] if cache is not None else None
@@ -2506,50 +2985,130 @@ class DecoderLayer(nn.Module):
         else:
             mask = _cache_padding_mask(conv, x.shape[1])
         attention_input = self.get("attention_input")
-        mixed = (
-            attention_input(blocks, x)
-            if attention_input is not None
-            else x[..., None, :]
-        )
-        if self.is_sliding and messages is None:
-            attn = self["self_attn"](
-                _rms(self["input_layernorm"], mixed[..., 0, :]).astype(x.dtype),
-                cache=cache,
-                conv_mask=mask,
+        fused_attn = False
+        if (
+            FAST_DECODE
+            and FAST_ATTN_RES
+            and not self.training
+            and attention_input is not None
+            and messages is None
+            and FAST_ATTN_RES_NORM
+            and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+            and _gpu_ok()
+        ):
+            norm_eps = self[
+                "input_layernorm" if self.is_sliding else "q_input_layernorm"
+            ].eps
+            normed = attention_residual_norm(
+                blocks,
+                x,
+                attention_input["query"],
+                self._attn_norm_weight(False),
+                attention_input.normalize_values,
+                norm_eps,
+                x.dtype,
             )
-        else:
-            fast_ctrl = messages is not None and self._fast_controllers(x)
-            if fast_ctrl:
-                down, gates = self._controller_stack(("attn", "k", "v"))
-                blended = _blend_controllers(
-                    mixed,
-                    messages[..., :3, :],
-                    down,
-                    gates,
-                    self.controllers["attn"].eps,
+            if normed is not None:
+                fused_attn = True
+                if self.is_sliding:
+                    attn = self["self_attn"](normed, cache=cache, conv_mask=mask)
+                else:
+                    attn = self["self_attn"](*normed, cache=cache, conv_mask=mask)
+        elif (
+            FAST_DECODE
+            and FAST_ATTN_RES
+            and FAST_CTRL
+            and FAST_CTRL_FUSE
+            and not self.training
+            and attention_input is not None
+            and messages is not None
+            and "controllers" in self
+            and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+            and _gpu_ok()
+        ):
+            _, _, down_t, gates_t = self._controller_stack(("attn", "k", "v"))
+            prep = attn_res_ctrl_prep(
+                blocks,
+                x,
+                attention_input["query"],
+                messages,
+                attention_input.normalize_values,
+                self["controllers"]["attn"].eps,
+                0,
+                3,
+                down_t.dtype,
+            )
+            if prep is not None:
+                fused_attn = True
+                mixed_rows, pair = prep
+                fg_pre = (pair @ down_t).astype(mx.float32) @ gates_t
+                norm_eps = self[
+                    "input_layernorm" if self.is_sliding else "q_input_layernorm"
+                ].eps
+                parts = ctrl_blend_rms_norm(
+                    fg_pre,
+                    mixed_rows,
+                    messages,
+                    self._attn_norm_weight(True),
+                    norm_eps,
+                    0,
+                    3,
+                    x.shape[:2],
+                    x.dtype,
                 )
-                parts = [blended[..., i, :] for i in range(3)]
+                attn = self["self_attn"](*parts, cache=cache, conv_mask=mask)
+        if not fused_attn:
+            mixed = (
+                attention_input(blocks, x)
+                if attention_input is not None
+                else x[..., None, :]
+            )
+            if self.is_sliding and messages is None:
+                attn = self["self_attn"](
+                    _rms(self["input_layernorm"], mixed[..., 0, :]).astype(x.dtype),
+                    cache=cache,
+                    conv_mask=mask,
+                )
             else:
-                parts = [mixed[..., min(i, mixed.shape[-2] - 1), :] for i in range(3)]
-            if messages is not None and not fast_ctrl:
-                parts = [
-                    self.controllers[name](part, messages[..., i, :])
-                    for i, (name, part) in enumerate(zip(("attn", "k", "v"), parts))
-                ]
-            norms = (
-                (self["input_layernorm"],) * 3
-                if self.is_sliding
-                else (
-                    self["q_input_layernorm"],
-                    self["k_input_layernorm"],
-                    self["v_input_layernorm"],
+                fast_ctrl = messages is not None and self._fast_controllers(x)
+                if fast_ctrl:
+                    down, gates, _, _ = self._controller_stack(("attn", "k", "v"))
+                    blended = _blend_controllers(
+                        mixed,
+                        messages[..., :3, :],
+                        down,
+                        gates,
+                        self.controllers["attn"].eps,
+                    )
+                    parts = [blended[..., i, :] for i in range(3)]
+                else:
+                    parts = [
+                        mixed[..., min(i, mixed.shape[-2] - 1), :] for i in range(3)
+                    ]
+                if messages is not None and not fast_ctrl:
+                    parts = [
+                        self.controllers[name](part, messages[..., i, :])
+                        for i, (name, part) in enumerate(zip(("attn", "k", "v"), parts))
+                    ]
+                norms = (
+                    (self["input_layernorm"],) * 3
+                    if self.is_sliding
+                    else (
+                        self["q_input_layernorm"],
+                        self["k_input_layernorm"],
+                        self["v_input_layernorm"],
+                    )
                 )
-            )
-            parts = [
-                _rms(norm, part).astype(x.dtype) for norm, part in zip(norms, parts)
-            ]
-            attn = self["self_attn"](*parts, cache=cache, conv_mask=mask)
-        glue = _fast_glue(x) and not self.training
+                parts = [
+                    _rms(norm, part).astype(x.dtype) for norm, part in zip(norms, parts)
+                ]
+                attn = self["self_attn"](*parts, cache=cache, conv_mask=mask)
+        glue = (
+            FAST_DECODE
+            and FAST_GLUE
+            and not self.training
+            and (x.shape[1] <= 8 or FAST_PREFILL_SCONV)
+        )
         residual = None
         if glue:
             residual = self["attn_sconv"].fused(
@@ -2559,48 +3118,113 @@ class DecoderLayer(nn.Module):
             attn_out = self.attn_sconv(attn, conv, mask)
             if self.is_block_boundary:
                 residual = attn_out.astype(mx.float32)
-            elif glue:
+            elif _fast_glue(x) and not self.training:
                 residual = _sum_f32(attn_out, x)
             else:
                 residual = attn_out.astype(mx.float32) + x.astype(mx.float32)
         if self.is_block_boundary:
             blocks.append(x)
-        hidden = self["mlp_input"](blocks, residual)[..., 0, :]
-        if messages is not None and self._fast_controllers(x):
-            down, gates = self._controller_stack(("mlp",))
-            hidden = _blend_controllers(
-                hidden[..., None, :],
-                messages[..., 3:, :],
-                down,
-                gates,
-                self.controllers["mlp"].eps,
-            )[..., 0, :]
-        elif messages is not None:
-            hidden = self.controllers["mlp"](hidden, messages[..., 3, :])
         state = None
         if glue and x.dtype == mx.bfloat16 and residual.dtype == mx.float32:
             state = _combine_sconv_state(self["mlp_sconv"], conv, mask, residual)
-        moe = self["mlp"].visit(
-            hidden, self["post_attention_layernorm"], x.dtype, state is not None
-        )
-        out = None
-        if isinstance(moe, tuple):
-            out = _combine_sconv(
-                self["mlp_sconv"], conv, state, moe[0], moe[1], residual, x.dtype
+        mlp_norm = self["post_attention_layernorm"]
+        normed_mlp = None
+        if (
+            FAST_DECODE
+            and FAST_ATTN_RES
+            and not self.training
+            and messages is None
+            and FAST_ATTN_RES_NORM
+            and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+            and _gpu_ok()
+        ):
+            normed_mlp = attention_residual_norm(
+                blocks,
+                residual,
+                self["mlp_input"]["query"],
+                _norm_weight_f32(mlp_norm) if FAST_NORM_F32 else mlp_norm["weight"],
+                self["mlp_input"].normalize_values,
+                mlp_norm.eps,
+                x.dtype,
             )
-        else:
-            hidden = (
-                moe
-                if moe is not None
-                else self.mlp(
-                    _rms(self.post_attention_layernorm, hidden).astype(x.dtype)
+        elif (
+            FAST_DECODE
+            and FAST_ATTN_RES
+            and FAST_CTRL
+            and FAST_CTRL_FUSE
+            and not self.training
+            and messages is not None
+            and "controllers" in self
+            and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+            and _gpu_ok()
+        ):
+            _, _, down_t, gates_t = self._controller_stack(("mlp",))
+            prep = attn_res_ctrl_prep(
+                blocks,
+                residual,
+                self["mlp_input"]["query"],
+                messages,
+                self["mlp_input"].normalize_values,
+                self["controllers"]["mlp"].eps,
+                3,
+                1,
+                down_t.dtype,
+            )
+            if prep is not None:
+                mixed_rows, pair = prep
+                fg_pre = (pair @ down_t).astype(mx.float32) @ gates_t
+                normed_mlp = ctrl_blend_rms_norm(
+                    fg_pre,
+                    mixed_rows,
+                    messages,
+                    _norm_weight_f32(mlp_norm) if FAST_NORM_F32 else mlp_norm["weight"],
+                    mlp_norm.eps,
+                    3,
+                    1,
+                    x.shape[:2],
+                    x.dtype,
                 )
-            )
-            if glue and hidden.dtype == x.dtype and residual.dtype == mx.float32:
-                out = self["mlp_sconv"].fused(hidden, conv, mask, residual, 2)
+        if normed_mlp is not None:
+            moe = self["mlp"].visit(normed_mlp, None, x.dtype, state is not None)
+            if isinstance(moe, tuple):
+                out = _combine_sconv(
+                    self["mlp_sconv"], conv, state, moe[0], moe[1], residual, x.dtype
+                )
+            else:
+                hidden = moe if moe is not None else self.mlp(normed_mlp)
+                out = None
+                if glue and hidden.dtype == x.dtype and residual.dtype == mx.float32:
+                    out = self["mlp_sconv"].fused(hidden, conv, mask, residual, 2)
+        else:
+            hidden = self["mlp_input"](blocks, residual)[..., 0, :]
+            if messages is not None and self._fast_controllers(x):
+                down, gates, _, _ = self._controller_stack(("mlp",))
+                hidden = _blend_controllers(
+                    hidden[..., None, :],
+                    messages[..., 3:, :],
+                    down,
+                    gates,
+                    self.controllers["mlp"].eps,
+                )[..., 0, :]
+            elif messages is not None:
+                hidden = self.controllers["mlp"](hidden, messages[..., 3, :])
+            moe = self["mlp"].visit(hidden, mlp_norm, x.dtype, state is not None)
+            out = None
+            if isinstance(moe, tuple):
+                out = _combine_sconv(
+                    self["mlp_sconv"], conv, state, moe[0], moe[1], residual, x.dtype
+                )
+            else:
+                hidden = (
+                    moe
+                    if moe is not None
+                    else self.mlp(_rms(mlp_norm, hidden).astype(x.dtype))
+                )
+                if glue and hidden.dtype == x.dtype and residual.dtype == mx.float32:
+                    out = self["mlp_sconv"].fused(hidden, conv, mask, residual, 2)
         if out is None:
             mlp_out = self.mlp_sconv(hidden, conv, mask)
-            if glue:
+            if _fast_glue(x) and not self.training:
                 out = _sum_f32_as(residual, mlp_out, x.dtype)
             else:
                 out = (residual + mlp_out.astype(mx.float32)).astype(x.dtype)
@@ -2635,6 +3259,8 @@ class TextModel(nn.Module):
         skip_final_norm=False,
         capture_layer_ids=None,
         speculative_verify=False,
+        logits_to_keep=0,
+        fuse_final_norm_for_logits=False,
     ):
         captures = {}
         if capture_layer_ids is not None and (
@@ -2666,6 +3292,7 @@ class TextModel(nn.Module):
             and cache
             and x.ndim == 3
             and x.shape[0] * x.shape[1] == 1
+            and _gpu_ok()
         )
         for visit, index in enumerate(self.layer_indices):
             if self.loop is not None and index == self.loop.core_start:
@@ -2682,7 +3309,7 @@ class TextModel(nn.Module):
                         and FAST_MESSAGES
                         and not self.training
                         and x.ndim == 3
-                        and x.shape[0] * x.shape[1] <= 8
+                        and (x.shape[0] * x.shape[1] <= 8 or PREFILL_ATTN_RES)
                     ):
                         bank = _message_bank(bank_states)
                     elif FAST_PASS_MESSAGES:
@@ -2719,8 +3346,70 @@ class TextModel(nn.Module):
                 and visit + 1 < total_visits
             ):
                 mx.async_eval(x)
-        h = self.final_input(blocks, x)[..., 0, :]
-        normalized = _rms(self.norm, h).astype(x.dtype)
+        if fuse_final_norm_for_logits and capture_layer_ids is None:
+            if logits_to_keep:
+                if logits_to_keep < 0:
+                    raise ValueError("logits_to_keep must be nonnegative")
+                if x.shape[1] > logits_to_keep:
+                    blocks = [bk[:, -logits_to_keep:, :] for bk in blocks]
+                    x = x[:, -logits_to_keep:, :]
+            round_dt = self.embed_norm.weight.dtype
+            norm_w = (
+                _norm_weight_f32(self.norm) if FAST_NORM_F32 else self.norm["weight"]
+            )
+            out = None
+            if (
+                FAST_DECODE
+                and FAST_ATTN_RES
+                and FAST_ATTN_RES_NORM
+                and not self.training
+                and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+                and _gpu_ok()
+            ):
+                out = attention_residual_norm(
+                    blocks,
+                    x,
+                    self.final_input["query"],
+                    norm_w,
+                    self.final_input.normalize_values,
+                    self.norm.eps,
+                    mx.float32,
+                    round_dtype=round_dt,
+                )
+            if out is None:
+                h = self.final_input(blocks, x)[..., 0, :]
+                out = _rms(self.norm, h).astype(round_dt).astype(mx.float32)
+            return out
+        need_norm = (not skip_final_norm) or (len(self.layer_indices) in requested)
+        normalized = None
+        h = None
+        if (
+            need_norm
+            and skip_final_norm is False
+            and len(self.layer_indices) not in requested
+            and FAST_DECODE
+            and FAST_ATTN_RES
+            and FAST_ATTN_RES_NORM
+            and not self.training
+            and (x.shape[1] <= 8 or PREFILL_ATTN_RES)
+            and _gpu_ok()
+        ):
+            norm_w = (
+                _norm_weight_f32(self.norm) if FAST_NORM_F32 else self.norm["weight"]
+            )
+            normalized = attention_residual_norm(
+                blocks,
+                x,
+                self.final_input["query"],
+                norm_w,
+                self.final_input.normalize_values,
+                self.norm.eps,
+                x.dtype,
+            )
+        if normalized is None:
+            h = self.final_input(blocks, x)[..., 0, :]
+            if need_norm:
+                normalized = _rms(self.norm, h).astype(x.dtype)
         if len(self.layer_indices) in requested:
             captures[len(self.layer_indices)] = normalized
         result = h if skip_final_norm else normalized
@@ -2757,6 +3446,10 @@ class LanguageModel(InklingLanguageModel):
     ):
         from ...speculative.cache_state import start_speculative_cache
 
+        logits_to_keep = (
+            (kwargs.get("logits_to_keep", 0) or 0) if FAST_LOGITS_TO_KEEP else 0
+        )
+        fuse_final = not skip_logits and not return_hidden and capture_layer_ids is None
         transaction = None
         if speculative_verify:
             length = inputs.shape[1] if inputs is not None else inputs_embeds.shape[1]
@@ -2769,16 +3462,24 @@ class LanguageModel(InklingLanguageModel):
                 skip_final_norm=True,
                 capture_layer_ids=capture_layer_ids,
                 speculative_verify=speculative_verify,
+                logits_to_keep=logits_to_keep if fuse_final else 0,
+                fuse_final_norm_for_logits=fuse_final,
             )
             pre_norm, captured = (
                 result if capture_layer_ids is not None else (result, None)
             )
+            if skip_logits:
+                logits = None
+            elif fuse_final:
+                logits = self._logits_from_norm(pre_norm, already_promoted=True)
+            else:
+                logits = project_logits(
+                    pre_norm,
+                    lambda hs: self._logits_from_norm(_rms(self.model.norm, hs)),
+                    logits_to_keep,
+                )
             return LanguageModelOutput(
-                logits=(
-                    None
-                    if skip_logits
-                    else self._logits_from_norm(_rms(self.model.norm, pre_norm))
-                ),
+                logits=logits,
                 hidden_states=(
                     captured
                     if capture_layer_ids is not None
@@ -2884,11 +3585,12 @@ class LanguageModel(InklingLanguageModel):
             mode="affine",
         )
 
-    def _logits_from_norm(self, h):
+    def _logits_from_norm(self, h, already_promoted=False):
         # hf_quant_config.json stores BF16 unembedding weights but requires
         # fwd_output_dtype=float32. Promote the product before multiplication;
         # casting BF16 scores afterwards loses the accumulator's low bits.
-        h = h.astype(self.model.embed_norm.weight.dtype).astype(mx.float32)
+        if not already_promoted:
+            h = h.astype(self.model.embed_norm.weight.dtype).astype(mx.float32)
         if (
             not self.training
             and type(self.lm_head) is nn.Linear
