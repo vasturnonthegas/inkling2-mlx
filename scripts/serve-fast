@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+"""Unified mutual-exclusion launcher for Apple M5 Max local model serving.
+
+Cleanly switches between three 48 GiB-contending local backends so at most one
+large model ever occupies unified GPU memory at a time:
+  1. qwen4    — Qwen4-35B-A3B Super-Stack (qwen4-m5-speedrun, port 18080)
+  2. inkling  — Inkling 2 Mini peak-TPS server (inkling2-mlx / mlx_vlm.server, port 8080)
+  3. ollama   — Ollama resident model runner (unloading idle/stale models, port 11434)
+
+Subcommands: qwen4, inkling, ollama, stop, status, bench.
+Ready to symlink to ~/.local/bin/serve-fast (resolves repo via os.path.realpath).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_PATH = Path(os.path.realpath(__file__))
+DEFAULT_INKLING_REPO = SCRIPT_PATH.parent.parent
+DEFAULT_QWEN4_REPO = Path("/Users/taj/projs/qwen4-m5-speedrun")
+DEFAULT_STATE_DIR = Path(
+    os.environ.get("SERVE_FAST_STATE_DIR", str(Path.home() / ".cache" / "serve-fast"))
+)
+
+DEFAULT_QWEN4_PORT = int(os.environ.get("SERVE_FAST_QWEN4_PORT", "18080"))
+DEFAULT_INKLING_PORT = int(os.environ.get("SERVE_FAST_INKLING_PORT", "8080"))
+DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+if not DEFAULT_OLLAMA_URL.startswith(("http://", "https://")):
+    DEFAULT_OLLAMA_URL = f"http://{DEFAULT_OLLAMA_URL}"
+
+DEFAULT_QWEN4_MODEL_ID = "vkhrystych/Qwen4-35B-A3B-M5-Speedrun"
+DEFAULT_INKLING_4BIT_ID = "mlx-community/Inkling-2-Mini-4bit"
+GPU_LOCK_DIR = Path(os.environ.get("M5_GPU_BENCH_LOCK", "/tmp/m5_gpu_bench.lock"))
+
+
+def _state_dir() -> Path:
+    return Path(os.environ.get("SERVE_FAST_STATE_DIR", str(DEFAULT_STATE_DIR))).expanduser()
+
+
+def _qwen4_repo() -> Path:
+    return Path(os.environ.get("QWEN4_REPO", str(DEFAULT_QWEN4_REPO))).expanduser()
+
+
+def _inkling_repo() -> Path:
+    return Path(os.environ.get("INKLING_REPO", str(DEFAULT_INKLING_REPO))).expanduser()
+
+
+def _hf_hub_dir() -> Path:
+    return Path(os.environ.get("HF_HUB_CACHE", str(Path.home() / ".cache" / "huggingface" / "hub")))
+
+
+def resolve_cached_hf_snapshot(repo_or_path: str) -> str:
+    """Resolve an HF repo ID to a local cached snapshot directory when available."""
+    p = Path(repo_or_path).expanduser()
+    if p.exists():
+        return str(p.resolve())
+    if "/" not in repo_or_path:
+        return repo_or_path
+    org, name = repo_or_path.split("/", 1)
+    repo_dir = _hf_hub_dir() / f"models--{org}--{name}"
+    ref_main = repo_dir / "refs" / "main"
+    snapshots_dir = repo_dir / "snapshots"
+    if ref_main.is_file():
+        rev = ref_main.read_text(encoding="utf-8").strip()
+        snap = snapshots_dir / rev
+        if snap.is_dir():
+            return str(snap)
+    if snapshots_dir.is_dir():
+        snaps = sorted(d for d in snapshots_dir.iterdir() if d.is_dir())
+        if snaps:
+            return str(snaps[-1])
+    return repo_or_path
+
+
+def resolve_inkling_model(quant: str, explicit_model: Optional[str]) -> str:
+    if explicit_model:
+        return resolve_cached_hf_snapshot(explicit_model)
+    env_model = os.environ.get("INKLING_MODEL")
+    if env_model:
+        return resolve_cached_hf_snapshot(env_model)
+
+    export_root = Path(
+        os.environ.get("INKLING_EXPORT_DIR", str(Path.home() / ".cache" / "inkling2-mlx"))
+    ).expanduser()
+    candidates = [
+        export_root / f"Inkling-2-Mini-MLX-{quant}-mixed",
+        export_root / f"inkling2-{quant}-mixed",
+    ]
+    for cand in candidates:
+        if (cand / "config.json").is_file():
+            return str(cand)
+    if quant == "6bit":
+        print(
+            f"[serve-fast] Note: no 6-bit mixed export found in {export_root}; "
+            f"falling back to {DEFAULT_INKLING_4BIT_ID}. Export 6-bit via: "
+            f"scripts/export_inkling2_mixed.py --from-ollama --bits 6 -o {export_root / 'inkling2-6bit-mixed'}",
+            file=sys.stderr,
+        )
+    return resolve_cached_hf_snapshot(DEFAULT_INKLING_4BIT_ID)
+
+
+def _read_state() -> Dict[str, Any]:
+    path = _state_dir() / "state.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_state(data: Dict[str, Any]) -> None:
+    sdir = _state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    tmp = sdir / "state.json.tmp"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(sdir / "state.json")
+
+
+@contextlib.contextmanager
+def switch_lock():
+    sdir = _state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "switch.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def http_json(
+    url: str,
+    payload: Optional[dict] = None,
+    timeout: float = 3.0,
+) -> Tuple[int, Any]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError:
+                return resp.status, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except json.JSONDecodeError:
+            return exc.code, raw
+
+
+def is_health_ready(backend: str, status: int, body: Any) -> Tuple[bool, str]:
+    """Parse /health JSON from mlx_vlm.server (inkling) or tensorfold (qwen4)."""
+    if status != 200 or not isinstance(body, dict):
+        return False, f"http_{status}"
+    if backend == "qwen4":
+        if body.get("warming"):
+            return False, "warming"
+        st = str(body.get("status", "")).lower()
+        if st in ("ok", "healthy", "ready"):
+            return True, "ready"
+        return False, f"status={st!r}"
+    if backend == "inkling":
+        failures = body.get("preload_failures")
+        if failures:
+            raise RuntimeError(f"Inkling server preload failed: {failures}")
+        if body.get("preload_in_progress"):
+            prog = body.get("model_load_progress") or {}
+            stage = prog.get("stage", "loading")
+            pct = prog.get("stage_percent")
+            return False, f"{stage} ({pct}%)" if pct is not None else str(stage)
+        if body.get("model_ready") is True:
+            return True, "ready"
+        if body.get("loaded_model"):
+            return True, "ready"
+        return False, "waiting_for_model"
+    return True, "ready"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _pid_rss_gib(pid: int) -> Optional[float]:
+    if not _pid_alive(pid):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(pid)], stderr=subprocess.DEVNULL
+        )
+        kb = int(out.decode().strip())
+        return round(kb / (1024.0 * 1024.0), 3)
+    except Exception:
+        return None
+
+
+def _pids_listening_on_port(port: int) -> List[int]:
+    try:
+        out = subprocess.check_output(
+            ["lsof", "-ti", f"TCP:{port}", "-sTCP:LISTEN"], stderr=subprocess.DEVNULL
+        )
+        return sorted({int(x) for x in out.decode().split() if x.strip().isdigit()})
+    except subprocess.CalledProcessError:
+        return []
+
+
+def _pids_matching_pattern(pattern: str) -> List[int]:
+    try:
+        out = subprocess.check_output(["pgrep", "-f", pattern], stderr=subprocess.DEVNULL)
+        me = os.getpid()
+        return sorted(
+            {int(x) for x in out.decode().split() if x.strip().isdigit() and int(x) != me}
+        )
+    except subprocess.CalledProcessError:
+        return []
+
+
+def _terminate_pids(pids: List[int], timeout: float = 8.0) -> List[int]:
+    alive = [p for p in dict.fromkeys(pids) if _pid_alive(p)]
+    if not alive:
+        return []
+    for p in alive:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(p, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        alive = [p for p in alive if _pid_alive(p)]
+        if not alive:
+            return []
+        time.sleep(0.2)
+    for p in alive:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(p, signal.SIGKILL)
+    time.sleep(0.3)
+    return [p for p in alive if _pid_alive(p)]
+
+
+def stop_qwen4(port: int = DEFAULT_QWEN4_PORT, state: Optional[dict] = None) -> List[int]:
+    pids: List[int] = []
+    if state and state.get("backend") == "qwen4":
+        if isinstance(state.get("pid"), int):
+            pids.append(state["pid"])
+        if isinstance(state.get("port"), int):
+            pids.extend(_pids_listening_on_port(state["port"]))
+    pids.extend(_pids_listening_on_port(port))
+    pids.extend(_pids_matching_pattern(r"tensorfold(\s|\.|/)serve"))
+    killed = [p for p in dict.fromkeys(pids) if _pid_alive(p)]
+    still = _terminate_pids(killed)
+    if still:
+        raise RuntimeError(f"Failed to terminate Qwen4 PID(s): {still}")
+    return killed
+
+
+def stop_inkling(port: int = DEFAULT_INKLING_PORT, state: Optional[dict] = None) -> List[int]:
+    pids: List[int] = []
+    if state and state.get("backend") == "inkling":
+        if isinstance(state.get("pid"), int):
+            pids.append(state["pid"])
+        if isinstance(state.get("port"), int):
+            pids.extend(_pids_listening_on_port(state["port"]))
+    pids.extend(_pids_listening_on_port(port))
+    pids.extend(_pids_matching_pattern(r"mlx_vlm\.server|inkling_fast.*serve|inkling-fast serve"))
+    killed = [p for p in dict.fromkeys(pids) if _pid_alive(p)]
+    still = _terminate_pids(killed)
+    if still:
+        raise RuntimeError(f"Failed to terminate Inkling PID(s): {still}")
+    return killed
+
+
+def ollama_ps(ollama_url: str = DEFAULT_OLLAMA_URL) -> Tuple[bool, List[dict]]:
+    try:
+        st, body = http_json(f"{ollama_url.rstrip('/')}/api/ps", timeout=2.5)
+        if st == 200 and isinstance(body, dict):
+            return True, list(body.get("models") or [])
+    except Exception:
+        pass
+    return False, []
+
+
+def unload_ollama_models(
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    *,
+    keep_model: Optional[str] = None,
+    timeout: float = 15.0,
+) -> List[str]:
+    """Unload resident Ollama models (optionally preserving `keep_model`)."""
+    reachable, models = ollama_ps(ollama_url)
+    if not reachable or not models:
+        return []
+    to_unload = [
+        str(m.get("name") or m.get("model"))
+        for m in models
+        if (m.get("name") or m.get("model"))
+        and (keep_model is None or str(m.get("name") or m.get("model")) != keep_model)
+    ]
+    if not to_unload:
+        return []
+    for name in to_unload:
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["ollama", "stop", name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+            )
+        with contextlib.suppress(Exception):
+            http_json(
+                f"{ollama_url.rstrip('/')}/api/generate",
+                payload={"model": name, "keep_alive": 0, "stream": False},
+                timeout=8.0,
+            )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _, cur = ollama_ps(ollama_url)
+        remaining = [
+            str(m.get("name") or m.get("model"))
+            for m in cur
+            if keep_model is None or str(m.get("name") or m.get("model")) != keep_model
+        ]
+        if not remaining:
+            return to_unload
+        time.sleep(0.3)
+    raise RuntimeError(f"Ollama model(s) failed to unload within {timeout}s: {to_unload}")
+
+
+def _teardown_all(
+    qwen4_port: int = DEFAULT_QWEN4_PORT,
+    inkling_port: int = DEFAULT_INKLING_PORT,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    *,
+    keep_ollama_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    state = _read_state()
+    q_killed = stop_qwen4(qwen4_port, state=state)
+    i_killed = stop_inkling(inkling_port, state=state)
+    o_unloaded = unload_ollama_models(ollama_url, keep_model=keep_ollama_model)
+    return {
+        "qwen4_killed": q_killed,
+        "inkling_killed": i_killed,
+        "ollama_unloaded": o_unloaded,
+    }
+
+
+def _tail_file(path: Path, n_lines: int = 30) -> str:
+    if not path.is_file():
+        return ""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-n_lines:])
+
+
+def _wait_for_server(
+    backend: str,
+    url: str,
+    proc: subprocess.Popen,
+    log_path: Path,
+    timeout: float = 240.0,
+) -> float:
+    t0 = time.monotonic()
+    last_reason = "starting"
+    while time.monotonic() - t0 < timeout:
+        rc = proc.poll()
+        if rc is not None:
+            tail = _tail_file(log_path)
+            raise RuntimeError(
+                f"{backend} server exited early with code {rc}.\n--- {log_path} ---\n{tail}"
+            )
+        try:
+            st, body = http_json(f"{url}/health", timeout=2.0)
+            ready, reason = is_health_ready(backend, st, body)
+            last_reason = reason
+            if ready:
+                return time.monotonic() - t0
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last_reason = type(exc).__name__
+        time.sleep(0.5)
+    tail = _tail_file(log_path)
+    raise TimeoutError(
+        f"{backend} server at {url} did not become ready in {timeout:.0f}s (last={last_reason}).\n{tail}"
+    )
+
+
+def _inkling_python() -> str:
+    venv_py = _inkling_repo() / ".venv" / "bin" / "python"
+    if venv_py.is_file() and os.access(venv_py, os.X_OK):
+        return str(venv_py)
+    return sys.executable
+
+
+def _build_qwen4_cmd(args: argparse.Namespace) -> Tuple[List[str], Dict[str, str], str]:
+    repo = _qwen4_repo()
+    serve_sh = repo / "scripts" / "serve.sh"
+    if not serve_sh.is_file():
+        raise FileNotFoundError(f"Qwen4 launcher not found: {serve_sh}")
+    model = resolve_cached_hf_snapshot(args.model or DEFAULT_QWEN4_MODEL_ID)
+    # macOS /bin/bash 3.2 treats empty "${EXTRA_ARGS[@]}" in serve.sh (set -u) as unbound.
+    extra = list(args.extra or []) or ["--no-update-check"]
+    cmd = [
+        "bash",
+        str(serve_sh),
+        "--mode",
+        args.mode,
+        "--model",
+        model,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--context",
+        str(args.context),
+        "--alias",
+        args.alias,
+        "--",
+        *extra,
+    ]
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        total_bytes = int(
+            subprocess.check_output(["sysctl", "-n", "hw.memsize"], stderr=subprocess.DEVNULL)
+            .decode()
+            .strip()
+        )
+    except Exception:
+        total_bytes = 0
+    if 0 < total_bytes <= 52 * (1024**3):
+        # On 48 GiB Macs (37.4 GiB cap), 28.64 GiB GPU-resident weights + 4,096-token prefill
+        # workspace (~4.36 GiB) leave <1.4 GiB inside a 34.4 GiB MLX budget and can trip
+        # PromptMemory.fit_window(8192). A 2,048-token prefill step + 2.0 GiB process reserve
+        # adds ~3.2 GiB headroom so --context 8192 fits deterministically without altering decode.
+        env.setdefault("R19_PREFILL_STEP", "2048")
+        env.setdefault("TF_PROCESS_RESERVE_GB", "2.0")
+    return cmd, env, model
+
+
+def _build_inkling_cmd(args: argparse.Namespace) -> Tuple[List[str], Dict[str, str], str]:
+    repo = _inkling_repo()
+    py = _inkling_python()
+    model = resolve_inkling_model(args.quant, args.model)
+    cmd = [
+        py,
+        "-m",
+        "mlx_vlm.server",
+        "--model",
+        model,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--prefill-step-size",
+        str(args.prefill_step_size),
+        "--max-num-seqs",
+        str(args.max_num_seqs),
+    ]
+    if args.draft:
+        draft_target = model if args.draft == "auto" else resolve_cached_hf_snapshot(args.draft)
+        cmd.extend(["--draft-model", draft_target, "--draft-kind", "dflash"])
+    cmd.extend(args.extra or [])
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPATH"] = f"{repo}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo)
+    env.setdefault("INKLING2_FAST_DECODE", "1")
+    env.setdefault("APC_ENABLED", "1")
+    env.setdefault("MLX_VLM_DSPARK_AUTO_OFF", "1")
+    return cmd, env, model
+
+
+def _launch_server(
+    backend: str,
+    cmd: List[str],
+    env: Dict[str, str],
+    cwd: Path,
+    url: str,
+    port: int,
+    model_id: str,
+    alias: str,
+    *,
+    foreground: bool,
+    timeout: float,
+) -> int:
+    sdir = _state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    log_path = sdir / f"{backend}.log"
+    if foreground:
+        print(f"==> Launching {backend} in foreground: {' '.join(cmd)}", flush=True)
+        os.execvpe(cmd[0], cmd, env)
+        return 0
+
+    with open(log_path, "wb") as log_f:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    try:
+        ready_s = _wait_for_server(backend, url, proc, log_path, timeout=timeout)
+    except BaseException:
+        _terminate_pids([proc.pid])
+        raise
+
+    rss = _pid_rss_gib(proc.pid)
+    _write_state(
+        {
+            "backend": backend,
+            "pid": proc.pid,
+            "port": port,
+            "url": url,
+            "model": model_id,
+            "alias": alias,
+            "log": str(log_path),
+            "started_at": time.time(),
+        }
+    )
+    print(
+        f"READY [{backend}] pid={proc.pid} url={url}/v1 model={alias} "
+        f"startup={ready_s:.2f}s rss={rss if rss is not None else '?'} GiB log={log_path}"
+    )
+    return 0
+
+
+def cmd_qwen4(args: argparse.Namespace) -> int:
+    cmd, env, model = _build_qwen4_cmd(args)
+    if args.dry_run:
+        print(json.dumps({"backend": "qwen4", "cmd": cmd, "model": model, "port": args.port}, indent=2))
+        return 0
+    with switch_lock():
+        summary = _teardown_all(qwen4_port=args.port, inkling_port=DEFAULT_INKLING_PORT)
+        print(f"Teardown: {summary}", flush=True)
+        return _launch_server(
+            "qwen4",
+            cmd,
+            env,
+            _qwen4_repo(),
+            f"http://{args.host}:{args.port}",
+            args.port,
+            model,
+            args.alias,
+            foreground=args.foreground,
+            timeout=args.timeout,
+        )
+
+
+def cmd_inkling(args: argparse.Namespace) -> int:
+    cmd, env, model = _build_inkling_cmd(args)
+    if args.dry_run:
+        print(json.dumps({"backend": "inkling", "cmd": cmd, "model": model, "port": args.port}, indent=2))
+        return 0
+    with switch_lock():
+        summary = _teardown_all(qwen4_port=DEFAULT_QWEN4_PORT, inkling_port=args.port)
+        print(f"Teardown: {summary}", flush=True)
+        return _launch_server(
+            "inkling",
+            cmd,
+            env,
+            _inkling_repo(),
+            f"http://{args.host}:{args.port}",
+            args.port,
+            model,
+            model,
+            foreground=args.foreground,
+            timeout=args.timeout,
+        )
+
+
+def _ensure_ollama_daemon(ollama_url: str) -> None:
+    reachable, _ = ollama_ps(ollama_url)
+    if reachable:
+        return
+    log_path = _state_dir() / "ollama.log"
+    _state_dir().mkdir(parents=True, exist_ok=True)
+    with open(log_path, "wb") as log_f:
+        subprocess.Popen(
+            ["ollama", "serve"],
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        reachable, _ = ollama_ps(ollama_url)
+        if reachable:
+            return
+        time.sleep(0.3)
+    raise RuntimeError("Timed out starting `ollama serve`")
+
+
+def cmd_ollama(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "backend": "ollama",
+                    "model": args.model,
+                    "unload_only": args.unload_only,
+                    "keep_alive": args.keep_alive,
+                    "url": args.ollama_url,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    with switch_lock():
+        summary = _teardown_all(
+            qwen4_port=DEFAULT_QWEN4_PORT,
+            inkling_port=DEFAULT_INKLING_PORT,
+            ollama_url=args.ollama_url,
+            keep_ollama_model=None if (args.unload_only or not args.model) else args.model,
+        )
+        print(f"Teardown: {summary}", flush=True)
+        if args.unload_only or not args.model:
+            _write_state({"backend": "none", "updated_at": time.time()})
+            print("Ollama unloaded; 0 resident models.")
+            return 0
+        _ensure_ollama_daemon(args.ollama_url)
+        t0 = time.monotonic()
+        st, body = http_json(
+            f"{args.ollama_url.rstrip('/')}/api/generate",
+            payload={"model": args.model, "prompt": "", "keep_alive": args.keep_alive, "stream": False},
+            timeout=180.0,
+        )
+        if st != 200:
+            raise RuntimeError(f"Failed to warm Ollama model {args.model!r}: http {st} {body}")
+        _, loaded = ollama_ps(args.ollama_url)
+        _write_state(
+            {
+                "backend": "ollama",
+                "model": args.model,
+                "url": args.ollama_url,
+                "started_at": time.time(),
+            }
+        )
+        print(
+            f"READY [ollama] model={args.model} url={args.ollama_url}/v1 "
+            f"startup={time.monotonic() - t0:.2f}s resident={len(loaded)}"
+        )
+        return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        print(json.dumps({"action": "stop_all"}, indent=2))
+        return 0
+    with switch_lock():
+        summary = _teardown_all(
+            qwen4_port=args.qwen4_port,
+            inkling_port=args.inkling_port,
+            ollama_url=args.ollama_url,
+        )
+        _write_state({"backend": "none", "stopped_at": time.time()})
+        print(f"Stopped all backends: {json.dumps(summary)}")
+        return 0
+
+
+def _macos_memory_summary() -> Dict[str, Any]:
+    try:
+        total_bytes = int(
+            subprocess.check_output(["sysctl", "-n", "hw.memsize"], stderr=subprocess.DEVNULL)
+            .decode()
+            .strip()
+        )
+        vm = subprocess.check_output(["vm_stat"], stderr=subprocess.DEVNULL).decode()
+        ps_m = re.search(r"page size of (\d+) bytes", vm)
+        page_size = int(ps_m.group(1)) if ps_m else 16384
+        pages = {}
+        for line in vm.splitlines():
+            m = re.match(r"Pages ([^:]+):\s+(\d+)\.", line.strip())
+            if m:
+                pages[m.group(1).lower()] = int(m.group(2))
+        used_pages = (
+            pages.get("active", 0)
+            + pages.get("wired down", 0)
+            + pages.get("occupied by compressor", 0)
+        )
+        return {
+            "total_gib": round(total_bytes / (1024**3), 2),
+            "used_gib": round(used_pages * page_size / (1024**3), 2),
+            "free_gib": round(pages.get("free", 0) * page_size / (1024**3), 2),
+            "wired_gib": round(pages.get("wired down", 0) * page_size / (1024**3), 2),
+            "compressor_gib": round(pages.get("occupied by compressor", 0) * page_size / (1024**3), 2),
+        }
+    except Exception:
+        return {}
+
+
+def _probe_http_backend(name: str, port: int) -> Dict[str, Any]:
+    url = f"http://127.0.0.1:{port}"
+    pids = _pids_listening_on_port(port)
+    rss_gib = sum(_pid_rss_gib(p) or 0.0 for p in pids) if pids else 0.0
+    health = None
+    ready = False
+    reason = "stopped"
+    if pids:
+        try:
+            st, body = http_json(f"{url}/health", timeout=2.0)
+            health = body
+            ready, reason = is_health_ready(name, st, body)
+        except Exception as exc:
+            reason = f"probe_err:{type(exc).__name__}"
+    return {
+        "backend": name,
+        "running": bool(pids),
+        "ready": ready,
+        "reason": reason,
+        "port": port,
+        "url": url,
+        "pids": pids,
+        "rss_gib": round(rss_gib, 3),
+        "health": health,
+    }
+
+
+def collect_status(
+    qwen4_port: int = DEFAULT_QWEN4_PORT,
+    inkling_port: int = DEFAULT_INKLING_PORT,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+) -> Dict[str, Any]:
+    q = _probe_http_backend("qwen4", qwen4_port)
+    i = _probe_http_backend("inkling", inkling_port)
+    o_up, o_models = ollama_ps(ollama_url)
+    o_vram_gib = round(sum(float(m.get("size_vram", 0)) for m in o_models) / (1024**3), 3)
+    o = {
+        "backend": "ollama",
+        "daemon_running": o_up,
+        "resident_models": [
+            {
+                "name": m.get("name") or m.get("model"),
+                "size_gib": round(float(m.get("size", 0)) / (1024**3), 2),
+                "size_vram_gib": round(float(m.get("size_vram", 0)) / (1024**3), 2),
+            }
+            for m in o_models
+        ],
+        "vram_gib": o_vram_gib,
+        "url": ollama_url,
+    }
+    resident_backends = [
+        b
+        for b, flag in (("qwen4", q["running"]), ("inkling", i["running"]), ("ollama", bool(o_models)))
+        if flag
+    ]
+    return {
+        "resident_backends": resident_backends,
+        "contention": len(resident_backends) > 1,
+        "gpu_bench_lock_held": GPU_LOCK_DIR.exists(),
+        "memory": _macos_memory_summary(),
+        "qwen4": q,
+        "inkling": i,
+        "ollama": o,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = collect_status(args.qwen4_port, args.inkling_port, args.ollama_url)
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    mem = st["memory"]
+    mem_str = f"{mem.get('used_gib', '?')}/{mem.get('total_gib', '?')} GiB" if mem else "unknown"
+    excl = (
+        f"CONTENTION WARNING ({', '.join(st['resident_backends'])})"
+        if st["contention"]
+        else f"OK ({st['resident_backends'][0] if st['resident_backends'] else 'none'} resident)"
+    )
+    print(f"Mutual Exclusion: {excl} | Unified RAM: {mem_str} | GPU Lock: {st['gpu_bench_lock_held']}")
+    q, i, o = st["qwen4"], st["inkling"], st["ollama"]
+    print(f"  qwen4   (:{q['port']}): running={q['running']} ready={q['ready']} ({q['reason']}) pids={q['pids']} rss={q['rss_gib']} GiB")
+    print(f"  inkling (:{i['port']}): running={i['running']} ready={i['ready']} ({i['reason']}) pids={i['pids']} rss={i['rss_gib']} GiB")
+    om = [f"{m['name']}({m['size_vram_gib']} GiB)" for m in o["resident_models"]]
+    print(f"  ollama  ({o['url']}): daemon={o['daemon_running']} resident={om or '[]'}")
+    return 0
+
+
+def _pick_served_model_id(base_url: str, fallback: str, *, backend: str = "") -> str:
+    if backend == "ollama" and fallback:
+        return fallback
+    try:
+        st, body = http_json(f"{base_url.rstrip('/')}/v1/models", timeout=3.0)
+        if st == 200 and isinstance(body, dict) and body.get("data"):
+            # Prefer loaded model if 'loaded' key is present (mlx_vlm)
+            for item in body["data"]:
+                if item.get("loaded"):
+                    return str(item["id"])
+            for item in body["data"]:
+                if str(item.get("id")) == fallback:
+                    return fallback
+            return str(body["data"][0]["id"])
+    except Exception:
+        pass
+    return fallback
+
+
+def _stream_openai_chat(
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    *,
+    backend: str,
+) -> Dict[str, Any]:
+    url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    payload: Dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if backend == "qwen4":
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    elif backend == "inkling":
+        payload["enable_thinking"] = False
+        payload["reasoning_effort"] = "none"
+    # Note: Ollama's OpenAI /v1/chat/completions endpoint rejects reasoning_effort="none"
+    # ("invalid think value") and models without thinking reject reasoning_effort, so leave
+    # Ollama's payload strictly standard OpenAI.
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    t_first: Optional[float] = None
+    chunks_count = 0
+    completion_tokens = 0
+    prompt_tokens = 0
+    text_parts: List[str] = []
+
+    try:
+        resp_ctx = urllib.request.urlopen(req, timeout=180.0)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code} from {url} ({backend}): {err_body}") from exc
+
+    with resp_ctx as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                ev = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                completion_tokens = int(usage.get("completion_tokens") or completion_tokens)
+                prompt_tokens = int(usage.get("prompt_tokens") or prompt_tokens)
+            choices = ev.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if piece:
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    chunks_count += 1
+                    text_parts.append(piece)
+
+    t_end = time.perf_counter()
+    if t_first is None:
+        t_first = t_end
+    tokens = completion_tokens if completion_tokens > 0 else max(1, chunks_count)
+    ttft_ms = (t_first - t0) * 1000.0
+    decode_s = max(1e-6, t_end - t_first)
+    total_s = max(1e-6, t_end - t0)
+    decode_tps = (tokens - 1) / decode_s if tokens > 1 else tokens / total_s
+    e2e_tps = tokens / total_s
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": tokens,
+        "ttft_ms": ttft_ms,
+        "decode_tps": decode_tps,
+        "e2e_tps": e2e_tps,
+        "preview": "".join(text_parts)[:120].replace("\n", " "),
+    }
+
+
+def _bench_one_backend(
+    backend: str,
+    base_url: str,
+    model_hint: str,
+    runs: int,
+    max_tokens: int,
+    rss_gib: float,
+) -> Dict[str, Any]:
+    model_id = _pick_served_model_id(base_url, model_hint, backend=backend)
+    prompt = (
+        "Write a concise Python implementation of binary search on a sorted list of integers, "
+        "followed by a 2-sentence explanation of its loop invariant and time complexity."
+    )
+    # 1 warmup + `runs` timed runs
+    _stream_openai_chat(base_url, model_id, "Say ready.", min(24, max_tokens), backend=backend)
+    samples = [
+        _stream_openai_chat(base_url, model_id, prompt, max_tokens, backend=backend)
+        for _ in range(runs)
+    ]
+    return {
+        "backend": backend,
+        "model": model_id,
+        "url": base_url,
+        "rss_gib": rss_gib,
+        "runs": runs,
+        "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samples), 1),
+        "decode_tps_median": round(statistics.median(s["decode_tps"] for s in samples), 1),
+        "e2e_tps_median": round(statistics.median(s["e2e_tps"] for s in samples), 1),
+        "tokens_median": int(statistics.median(s["completion_tokens"] for s in samples)),
+    }
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    @contextlib.contextmanager
+    def _gpu_lock():
+        if not args.use_gpu_lock:
+            yield
+            return
+        while True:
+            try:
+                GPU_LOCK_DIR.mkdir(parents=False, exist_ok=False)
+                break
+            except FileExistsError:
+                time.sleep(3.0)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                GPU_LOCK_DIR.rmdir()
+
+    results: List[Dict[str, Any]] = []
+    with _gpu_lock():
+        target = args.target
+        if target == "active":
+            st = collect_status(args.qwen4_port, args.inkling_port, args.ollama_url)
+            if not st["resident_backends"]:
+                raise SystemExit("No resident backend running. Start qwen4, inkling, or ollama first.")
+            for b in st["resident_backends"]:
+                if b == "qwen4":
+                    results.append(
+                        _bench_one_backend(
+                            "qwen4", st["qwen4"]["url"], "qwen4", args.runs, args.max_tokens, st["qwen4"]["rss_gib"]
+                        )
+                    )
+                elif b == "inkling":
+                    results.append(
+                        _bench_one_backend(
+                            "inkling", st["inkling"]["url"], "Inkling-2-Mini", args.runs, args.max_tokens, st["inkling"]["rss_gib"]
+                        )
+                    )
+                elif b == "ollama":
+                    mname = st["ollama"]["resident_models"][0]["name"]
+                    results.append(
+                        _bench_one_backend(
+                            "ollama", args.ollama_url, mname, args.runs, args.max_tokens, st["ollama"]["vram_gib"]
+                        )
+                    )
+        else:
+            targets = ["inkling", "qwen4", "ollama"] if target == "all" else [target]
+            try:
+                for t in targets:
+                    if t == "inkling":
+                        ns = argparse.Namespace(
+                            quant=args.inkling_quant,
+                            model=args.inkling_model,
+                            host="127.0.0.1",
+                            port=args.inkling_port,
+                            prefill_step_size=512,
+                            max_num_seqs=1,
+                            draft=None,
+                            extra=[],
+                            foreground=False,
+                            dry_run=False,
+                            timeout=300.0,
+                        )
+                        cmd_inkling(ns)
+                        st = collect_status(args.qwen4_port, args.inkling_port, args.ollama_url)
+                        results.append(
+                            _bench_one_backend(
+                                "inkling", st["inkling"]["url"], "Inkling-2-Mini", args.runs, args.max_tokens, st["inkling"]["rss_gib"]
+                            )
+                        )
+                    elif t == "qwen4":
+                        ns = argparse.Namespace(
+                            mode=args.qwen4_mode,
+                            model=args.qwen4_model,
+                            host="127.0.0.1",
+                            port=args.qwen4_port,
+                            context=8192,
+                            alias="qwen4",
+                            extra=[],
+                            foreground=False,
+                            dry_run=False,
+                            timeout=600.0,
+                        )
+                        cmd_qwen4(ns)
+                        st = collect_status(args.qwen4_port, args.inkling_port, args.ollama_url)
+                        results.append(
+                            _bench_one_backend(
+                                "qwen4", st["qwen4"]["url"], "qwen4", args.runs, args.max_tokens, st["qwen4"]["rss_gib"]
+                            )
+                        )
+                    elif t == "ollama":
+                        ns = argparse.Namespace(
+                            model=args.ollama_model,
+                            keep_alive="15m",
+                            unload_only=False,
+                            ollama_url=args.ollama_url,
+                            dry_run=False,
+                        )
+                        cmd_ollama(ns)
+                        st = collect_status(args.qwen4_port, args.inkling_port, args.ollama_url)
+                        results.append(
+                            _bench_one_backend(
+                                "ollama", args.ollama_url, args.ollama_model, args.runs, args.max_tokens, st["ollama"]["vram_gib"]
+                            )
+                        )
+            finally:
+                if args.stop_after:
+                    with switch_lock():
+                        _teardown_all(args.qwen4_port, args.inkling_port, args.ollama_url)
+
+    if args.json:
+        print(json.dumps(results, indent=2))
+        return 0
+
+    print("\n| Backend | Model | TTFT (ms) | Decode (tok/s) | E2E (tok/s) | Tokens | Mem (GiB) |")
+    print("|---|---|---:|---:|---:|---:|---:|")
+    for r in results:
+        print(
+            f"| {r['backend']} | {Path(r['model']).name} | {r['ttft_ms_median']:.1f} | "
+            f"{r['decode_tps_median']:.1f} | {r['e2e_tps_median']:.1f} | {r['tokens_median']} | {r['rss_gib']:.2f} |"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="serve-fast",
+        description="Mutual-exclusion M5 Max model launcher (Qwen4 Super-Stack / Inkling 2 Mini / Ollama).",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    q = sub.add_parser("qwen4", help="Unload competitors and launch Qwen4 Super-Stack.")
+    q.add_argument("--mode", choices=("sweet-spot", "turbo", "lossless"), default="sweet-spot")
+    q.add_argument("--model", type=str, default=None)
+    q.add_argument("--host", type=str, default="127.0.0.1")
+    q.add_argument("--port", type=int, default=DEFAULT_QWEN4_PORT)
+    q.add_argument("--context", type=int, default=8192)
+    q.add_argument("--alias", type=str, default="qwen4")
+    q.add_argument("--timeout", type=float, default=600.0)
+    q.add_argument("--foreground", action="store_true")
+    q.add_argument("--dry-run", action="store_true")
+    q.add_argument("extra", nargs=argparse.REMAINDER)
+    q.set_defaults(fn=cmd_qwen4)
+
+    i = sub.add_parser("inkling", help="Unload competitors and launch Inkling 2 Mini server.")
+    i.add_argument("--quant", choices=("6bit", "4bit"), default="6bit")
+    i.add_argument("--model", type=str, default=None)
+    i.add_argument("--host", type=str, default="127.0.0.1")
+    i.add_argument("--port", type=int, default=DEFAULT_INKLING_PORT)
+    i.add_argument("--prefill-step-size", type=int, default=512)
+    i.add_argument("--max-num-seqs", type=int, default=1)
+    i.add_argument("--draft", nargs="?", const="auto", default=None)
+    i.add_argument("--timeout", type=float, default=300.0)
+    i.add_argument("--foreground", action="store_true")
+    i.add_argument("--dry-run", action="store_true")
+    i.add_argument("extra", nargs=argparse.REMAINDER)
+    i.set_defaults(fn=cmd_inkling)
+
+    o = sub.add_parser("ollama", help="Stop MLX/TensorFold servers and load/unload Ollama.")
+    o.add_argument("model", nargs="?", default=None, help="Optional Ollama model tag to warm.")
+    o.add_argument("--keep-alive", type=str, default="30m")
+    o.add_argument("--unload-only", action="store_true")
+    o.add_argument("--ollama-url", type=str, default=DEFAULT_OLLAMA_URL)
+    o.add_argument("--dry-run", action="store_true")
+    o.set_defaults(fn=cmd_ollama)
+
+    s = sub.add_parser("stop", help="Stop all running servers and unload Ollama models.")
+    s.add_argument("--qwen4-port", type=int, default=DEFAULT_QWEN4_PORT)
+    s.add_argument("--inkling-port", type=int, default=DEFAULT_INKLING_PORT)
+    s.add_argument("--ollama-url", type=str, default=DEFAULT_OLLAMA_URL)
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_stop)
+
+    st = sub.add_parser("status", help="Inspect running servers, Ollama residency, and RAM.")
+    st.add_argument("--qwen4-port", type=int, default=DEFAULT_QWEN4_PORT)
+    st.add_argument("--inkling-port", type=int, default=DEFAULT_INKLING_PORT)
+    st.add_argument("--ollama-url", type=str, default=DEFAULT_OLLAMA_URL)
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(fn=cmd_status)
+
+    b = sub.add_parser("bench", help="Benchmark active or named backend(s) via HTTP streaming.")
+    b.add_argument("target", nargs="?", choices=("active", "qwen4", "inkling", "ollama", "all"), default="active")
+    b.add_argument("--runs", type=int, default=3)
+    b.add_argument("--max-tokens", type=int, default=128)
+    b.add_argument("--qwen4-mode", choices=("sweet-spot", "turbo", "lossless"), default="sweet-spot")
+    b.add_argument("--qwen4-model", type=str, default=None)
+    b.add_argument("--qwen4-port", type=int, default=DEFAULT_QWEN4_PORT)
+    b.add_argument("--inkling-quant", choices=("6bit", "4bit"), default="6bit")
+    b.add_argument("--inkling-model", type=str, default=None)
+    b.add_argument("--inkling-port", type=int, default=DEFAULT_INKLING_PORT)
+    b.add_argument("--ollama-model", type=str, default="inkling-2-mini:latest")
+    b.add_argument("--ollama-url", type=str, default=DEFAULT_OLLAMA_URL)
+    b.add_argument("--use-gpu-lock", action="store_true")
+    b.add_argument("--stop-after", action="store_true")
+    b.add_argument("--json", action="store_true")
+    b.set_defaults(fn=cmd_bench)
+
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "extra", None) and args.extra[0] == "--":
+        args.extra = args.extra[1:]
+    return int(args.fn(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

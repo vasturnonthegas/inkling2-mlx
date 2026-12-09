@@ -128,14 +128,23 @@ class Model(nn.Module):
         super().__init__()
         self.config = config
         self.model_type = config.model_type
-        config.vision_config.text_hidden_size = config.text_config.hidden_size
-        config.vision_config.out_hidden_size = config.text_config.hidden_size
         self.language_model = LanguageModel(config.text_config)
-        self.vision_tower = VisionModel(config.vision_config)
+        if config.vision_config is not None and not getattr(
+            config.vision_config, "skip_vision", False
+        ):
+            config.vision_config.text_hidden_size = config.text_config.hidden_size
+            config.vision_config.out_hidden_size = config.text_config.hidden_size
+            self.vision_tower = VisionModel(config.vision_config)
+        else:
+            self.vision_tower = None
 
     def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
         h = self.language_model.model.embed(input_ids)
         if pixel_values is not None:
+            if self.vision_tower is None:
+                raise ValueError(
+                    "This Inkling 2 checkpoint is text-only (vision_tower was stripped)."
+                )
             features = self.vision_tower(
                 pixel_values, image_grid_thw=kwargs.get("image_grid_thw")
             ).astype(h.dtype)
@@ -348,10 +357,20 @@ class Model(nn.Module):
     def sanitize(self, weights):
         if _is_omlx_layout(weights):
             self._layout_from_weights = True
-            return self._from_omlx_layout(weights)
+            out = self._from_omlx_layout(weights)
+            if self.vision_tower is None:
+                return {
+                    k: v for k, v in out.items() if not k.startswith("vision_tower.")
+                }
+            return out
         self._layout_from_weights = _is_mlx_lm_layout(weights)
         if self._layout_from_weights:
-            return _from_mlx_lm_layout(weights)
+            out = _from_mlx_lm_layout(weights)
+            if self.vision_tower is None:
+                return {
+                    k: v for k, v in out.items() if not k.startswith("vision_tower.")
+                }
+            return out
         out, experts = {}, {}
         attn_names = {
             "wq_du": "q_proj",
@@ -426,6 +445,8 @@ class Model(nn.Module):
                 )
                 out[target] = value
             elif key.startswith("model.visual."):
+                if self.vision_tower is None:
+                    continue
                 sub = key[len("model.visual.") :].removeprefix("backbone.")
                 sub = (
                     sub.replace("ln_pre.", "pre_layernorm.")
@@ -439,7 +460,7 @@ class Model(nn.Module):
                     .replace(".mlp.c_proj.", ".mlp.fc2.")
                 )
                 out["vision_tower." + sub] = value
-            elif key.startswith("model.mtp.") or key.startswith("mtp."):
+            elif key.startswith(("model.mtp.", "mtp.", "draft.")):
                 continue
             else:
                 out[key] = value
