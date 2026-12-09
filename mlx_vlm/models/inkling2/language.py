@@ -24,6 +24,7 @@ import mlx.nn as nn
 from ..base import LanguageModelOutput
 from ..cache import (
     ArraysCache,
+    BatchKVCache,
     BatchRotatingKVCache,
     CacheList,
     KVCache,
@@ -215,7 +216,9 @@ _ROW_MASK_SRC = r"""
     if (j < 0) j += S;
     int dist = ((int)i + (S - LQ)) - j;
     T val;
-    if (dist < 0) {
+    if (HAS_LPAD && j < (int)lpad[b * lpad_strides[0]]) {
+        val = (T)(-1e30f);
+    } else if (dist < 0) {
         val = (T)(-1e30f);
     } else if (SLIDING > 0 && dist >= (int)SLIDING) {
         val = (T)(-1e30f);
@@ -235,15 +238,36 @@ _ROW_MASK_SRC = r"""
 """
 _ROW_MASK_KERNEL = []
 _ROW_MASK_SHIFTS = {}
+_ROW_MASK_DUMMY_LPAD = []
 
 
-def _row_mask_fast(rel, proj, kref, size, sliding, rel_extent, roll):
+def _dummy_lpad():
+    if not _ROW_MASK_DUMMY_LPAD:
+        _ROW_MASK_DUMMY_LPAD.append(mx.zeros((1,), mx.int32))
+    return _ROW_MASK_DUMMY_LPAD[0]
+
+
+def _normalize_lpad(left_padding, b: int):
+    if left_padding is None:
+        return None
+    if left_padding.ndim != 1 or left_padding.shape[0] != b:
+        return False
+    return left_padding if left_padding.dtype == mx.int32 else left_padding.astype(mx.int32)
+
+
+def _row_mask_fast(
+    rel, proj, kref, size, sliding, rel_extent, roll, left_padding=None
+):
     """Banded additive mask [B, H, LQ, S] for a few query rows, with physical
     slot p holding chronological key (p - roll) mod S. Same per-element
     arithmetic as the v2 mask kernel; None when not applicable."""
+    b, lq, h, d_rel = rel.shape
+    lpad = _normalize_lpad(left_padding, b)
+    if lpad is False:
+        return None
     if (
         rel.ndim != 4
-        or rel.shape[1] > 8
+        or lq > 8
         or kref.ndim < 3
         or kref.shape[2] != size
         or size < 1
@@ -255,7 +279,7 @@ def _row_mask_fast(rel, proj, kref, size, sliding, rel_extent, roll):
         _ROW_MASK_KERNEL.append(
             mx.fast.metal_kernel(
                 name="inkling2_banded_mask_rows",
-                input_names=["rel", "proj", "kshape", "shift"],
+                input_names=["rel", "proj", "kshape", "shift", "lpad"],
                 output_names=["out"],
                 source=_ROW_MASK_SRC,
                 ensure_row_contiguous=False,
@@ -268,15 +292,15 @@ def _row_mask_fast(rel, proj, kref, size, sliding, rel_extent, roll):
             _ROW_MASK_SHIFTS.clear()
         shift = mx.array([roll], mx.int32)
         _ROW_MASK_SHIFTS[roll] = shift
-    b, lq, h, d_rel = rel.shape
     tg = min(256, size)
     return _ROW_MASK_KERNEL[0](
-        inputs=[rel, proj, kref, shift],
+        inputs=[rel, proj, kref, shift, _dummy_lpad() if lpad is None else lpad],
         template=[
             ("T", rel.dtype),
             ("D_REL", d_rel),
             ("REL_EXTENT", int(rel_extent)),
             ("SLIDING", int(sliding)),
+            ("HAS_LPAD", lpad is not None),
         ],
         grid=(((size + tg - 1) // tg) * tg, lq, b * h),
         threadgroup=(tg, 1, 1),
@@ -316,7 +340,9 @@ _ROW_MASK_RAW_SRC = r"""
     if (j < 0) j += S;
     int dist = ((int)i + (S - LQ)) - j;
     T val;
-    if (dist < 0) {
+    if (HAS_LPAD && j < (int)lpad[b * lpad_strides[0]]) {
+        val = (T)(-1e30f);
+    } else if (dist < 0) {
         val = (T)(-1e30f);
     } else if (SLIDING > 0 && dist >= (int)SLIDING) {
         val = (T)(-1e30f);
@@ -336,21 +362,28 @@ _ROW_MASK_META = {}
 _ROW_MASK_TH = {}
 
 
-def _row_mask_raw(rp, rscale, rth, proj, size, sliding, rel_extent, roll):
+def _row_mask_raw(
+    rp, rscale, rth, proj, size, sliding, rel_extent, roll, left_padding=None
+):
     """Banded mask [B, H, LQ, S] from the raw r projection rp [B, LQ, H, d_rel]:
     r = bf16(l2_clip(rp * rscale, rth)) computed in-kernel exactly as the qkv-norm
     kernel does (same simd lanes), then the same mask arithmetic as
     _row_mask_fast. Only shape-free inputs, so it does not wait for the k
     update. None when not applicable."""
+    if rp.ndim != 4:
+        return None
+    b, lq, h, d_rel = rp.shape
+    lpad = _normalize_lpad(left_padding, b)
+    if lpad is False:
+        return None
     if (
-        rp.ndim != 4
-        or rp.shape[1] > 8
-        or not 1 <= rp.shape[3] <= 32
+        lq > 8
+        or not 1 <= d_rel <= 32
         or rp.dtype not in _ATTN_RES_DTYPES
-        or rscale.shape != (rp.shape[2], rp.shape[3])
+        or rscale.shape != (h, d_rel)
         or rscale.dtype not in _ATTN_RES_DTYPES
         or proj.ndim != 2
-        or proj.shape[0] != rp.shape[3]
+        or proj.shape[0] != d_rel
         or proj.shape[1] < int(rel_extent)
         or proj.dtype not in _ATTN_RES_DTYPES
         or size < 1
@@ -361,7 +394,7 @@ def _row_mask_raw(rp, rscale, rth, proj, size, sliding, rel_extent, roll):
         _ROW_MASK_RAW_KERNEL.append(
             mx.fast.metal_kernel(
                 name="inkling2_banded_mask_rows_raw",
-                input_names=["rel", "proj", "rscale", "th", "meta"],
+                input_names=["rel", "proj", "rscale", "th", "meta", "lpad"],
                 output_names=["out"],
                 source=_ROW_MASK_RAW_SRC,
                 ensure_row_contiguous=False,
@@ -380,15 +413,15 @@ def _row_mask_raw(rp, rscale, rth, proj, size, sliding, rel_extent, roll):
     if th is None:
         th = mx.array([float(rth)], mx.float32)
         _ROW_MASK_TH[float(rth)] = th
-    b, lq, h, d_rel = rp.shape
     tg = min(256, ((size + 31) // 32) * 32)
     return _ROW_MASK_RAW_KERNEL[0](
-        inputs=[rp, proj, rscale, th, meta],
+        inputs=[rp, proj, rscale, th, meta, _dummy_lpad() if lpad is None else lpad],
         template=[
             ("T", rp.dtype),
             ("D_REL", d_rel),
             ("REL_EXTENT", int(rel_extent)),
             ("SLIDING", int(sliding)),
+            ("HAS_LPAD", lpad is not None),
         ],
         grid=(((size + tg - 1) // tg) * tg, lq, b * h),
         threadgroup=(tg, 1, 1),
@@ -1053,38 +1086,44 @@ def _update_conv_cache(cache, index, state, inputs, mask):
 
 _DYN_CONV_SRC = r"""
     uint i = thread_position_in_grid.x;
+    uint b = thread_position_in_grid.y;
+    const int B = x_shape[0];
     const int L = x_shape[1];
     const int C = x_shape[2];
-    if ((int)i >= L * C) return;
+    if ((int)b >= B || (int)i >= L * C) return;
     int c = (int)i % C;
     int t = (int)i / C;
     int h = c / (C / NH);
-    float xv = float(x[(size_t)t * x_strides[1] + (size_t)c * x_strides[2]]);
-    ctx[(size_t)(KM1 + t) * C + c] = xv;
+    size_t xb = (size_t)b * x_strides[0];
+    size_t sb = (size_t)b * state_strides[0];
+    size_t db = (size_t)b * dyn_strides[0];
+    size_t cb = (size_t)b * (size_t)(KM1 + L) * C;
+    float xv = float(x[xb + (size_t)t * x_strides[1] + (size_t)c * x_strides[2]]);
+    ctx[cb + (size_t)(KM1 + t) * C + c] = xv;
     if (t == 0) {
         for (int s = 0; s < KM1; ++s)
-            ctx[(size_t)s * C + c] =
-                state[(size_t)s * state_strides[1] + (size_t)c * state_strides[2]];
+            ctx[cb + (size_t)s * C + c] =
+                state[sb + (size_t)s * state_strides[1] + (size_t)c * state_strides[2]];
     }
     float acc = 0.0f;
     for (int lag = 0; lag < KS; ++lag) {
         int p = t + KM1 - lag;
         float v = p < KM1
-            ? state[(size_t)p * state_strides[1] + (size_t)c * state_strides[2]]
-            : float(x[(size_t)(p - KM1) * x_strides[1] + (size_t)c * x_strides[2]]);
+            ? state[sb + (size_t)p * state_strides[1] + (size_t)c * state_strides[2]]
+            : float(x[xb + (size_t)(p - KM1) * x_strides[1] + (size_t)c * x_strides[2]]);
         float w = float(sw[(size_t)lag * sw_strides[0] + (size_t)c * sw_strides[1]])
-            + float(dyn[(size_t)t * dyn_strides[1]
+            + float(dyn[db + (size_t)t * dyn_strides[1]
                         + (size_t)(h * KS + lag) * dyn_strides[2]]);
         acc = acc + v * w;
     }
-    out[i] = T((acc + xv) / divisor);
+    out[(size_t)b * (size_t)L * C + (size_t)i] = T((acc + xv) / divisor);
 """
 _DYN_CONV_KERNEL = []
 _DYN_CONV_DIVISOR = {}
 
 
 def _dyn_conv_ok(mod, x, dyn, cache, mask):
-    """Whether the one-launch dynamic conv applies (one conversation, no mask)."""
+    """Whether the one-launch dynamic conv applies (1 <= B <= 8, no mask)."""
     k = mod.kernel_size
     if not (
         FAST_DECODE
@@ -1094,11 +1133,11 @@ def _dyn_conv_ok(mod, x, dyn, cache, mask):
         and mask is None
         and k >= 2
         and x.ndim == 3
-        and x.shape[0] == 1
+        and 1 <= x.shape[0] <= 8
         and 1 <= x.shape[1] <= 8
         and x.dtype in _ATTN_RES_DTYPES
         and dyn.dtype in _ATTN_RES_DTYPES
-        and dyn.shape == (1, x.shape[1], mod.num_heads * k)
+        and dyn.shape == (x.shape[0], x.shape[1], mod.num_heads * k)
         and x.shape[-1] % mod.num_heads == 0
         and mod.static_weight.shape == (k, x.shape[-1])
         and mod.static_weight.dtype in _ATTN_RES_DTYPES
@@ -1108,7 +1147,7 @@ def _dyn_conv_ok(mod, x, dyn, cache, mask):
     state = cache[mod.conv_idx]
     return (
         state is not None
-        and state.shape == (1, k - 1, x.shape[-1])
+        and state.shape == (x.shape[0], k - 1, x.shape[-1])
         and state.dtype == mx.float32
     )
 
@@ -1134,7 +1173,7 @@ def _dyn_conv_fast(mod, x, dyn, cache):
         divisor = mx.array(math.sqrt(2 * k + 1), mx.float32)
         _DYN_CONV_DIVISOR[k] = divisor
     state = cache[mod.conv_idx]
-    length, width = x.shape[1], x.shape[2]
+    batch, length, width = x.shape[0], x.shape[1], x.shape[2]
     out, ctx = _DYN_CONV_KERNEL[0](
         inputs=[x, state, mod["static_weight"], dyn, divisor],
         template=[
@@ -1143,9 +1182,9 @@ def _dyn_conv_fast(mod, x, dyn, cache):
             ("KS", k),
             ("KM1", k - 1),
         ],
-        grid=(length * width, 1, 1),
+        grid=(length * width, batch, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[x.shape, (1, k - 1 + length, width)],
+        output_shapes=[x.shape, (batch, k - 1 + length, width)],
         output_dtypes=[x.dtype, mx.float32],
     )
     if getattr(cache, "is_speculating", False):
@@ -1156,26 +1195,30 @@ def _dyn_conv_fast(mod, x, dyn, cache):
 
 _SCONV_PAIR_SRC = r"""
     uint i = thread_position_in_grid.x;
+    uint b = thread_position_in_grid.y;
+    int B = kx_shape[0];
     int C = kx_shape[2];
-    if ((int)i >= 2 * C) return;
+    if ((int)b >= B || (int)i >= 2 * C) return;
     bool second = (int)i >= C;
     int c = second ? (int)i - C : (int)i;
     float s0, s1, s2, x0;
     float w0, w1, w2, w3;
     if (second) {
-        s0 = float(vs[0 * vs_strides[1] + c * vs_strides[2]]);
-        s1 = float(vs[1 * vs_strides[1] + c * vs_strides[2]]);
-        s2 = float(vs[2 * vs_strides[1] + c * vs_strides[2]]);
-        x0 = float(vx[c * vx_strides[2]]);
+        size_t vsb = (size_t)b * vs_strides[0];
+        s0 = float(vs[vsb + 0 * vs_strides[1] + c * vs_strides[2]]);
+        s1 = float(vs[vsb + 1 * vs_strides[1] + c * vs_strides[2]]);
+        s2 = float(vs[vsb + 2 * vs_strides[1] + c * vs_strides[2]]);
+        x0 = float(vx[(size_t)b * vx_strides[0] + c * vx_strides[2]]);
         w0 = vw[c * vw_strides[0] + 0 * vw_strides[1]];
         w1 = vw[c * vw_strides[0] + 1 * vw_strides[1]];
         w2 = vw[c * vw_strides[0] + 2 * vw_strides[1]];
         w3 = vw[c * vw_strides[0] + 3 * vw_strides[1]];
     } else {
-        s0 = float(ks[0 * ks_strides[1] + c * ks_strides[2]]);
-        s1 = float(ks[1 * ks_strides[1] + c * ks_strides[2]]);
-        s2 = float(ks[2 * ks_strides[1] + c * ks_strides[2]]);
-        x0 = float(kx[c * kx_strides[2]]);
+        size_t ksb = (size_t)b * ks_strides[0];
+        s0 = float(ks[ksb + 0 * ks_strides[1] + c * ks_strides[2]]);
+        s1 = float(ks[ksb + 1 * ks_strides[1] + c * ks_strides[2]]);
+        s2 = float(ks[ksb + 2 * ks_strides[1] + c * ks_strides[2]]);
+        x0 = float(kx[(size_t)b * kx_strides[0] + c * kx_strides[2]]);
         w0 = kw[c * kw_strides[0] + 0 * kw_strides[1]];
         w1 = kw[c * kw_strides[0] + 1 * kw_strides[1]];
         w2 = kw[c * kw_strides[0] + 2 * kw_strides[1]];
@@ -1187,8 +1230,8 @@ _SCONV_PAIR_SRC = r"""
     value = value + s2 * w2;
     value = value + x0 * w3;
     T y = T((value + x0) / divisor);
-    device T* yo = second ? vo : ko;
-    device float* no = second ? vn : kn;
+    device T* yo = (second ? vo : ko) + (size_t)b * C;
+    device float* no = (second ? vn : kn) + (size_t)b * 3 * C;
     yo[c] = y;
     no[c] = s1;
     no[C + c] = s2;
@@ -1199,9 +1242,8 @@ _SCONV_PAIR_DIVISOR = {}
 
 
 def _sconv_pair(attn, k, v, conv, mask):
-    """k_sconv and v_sconv of a plain one-row sliding step in one launch, with
-    the next fp32 conv states written by the kernel; None when not applicable.
-    Same per-element arithmetic as short_convolution and _next_conv_state."""
+    """k_sconv and v_sconv of plain one-token-per-row sliding steps (1 <= B <= 8)
+    in one launch, with next fp32 conv states written by the kernel."""
     ksc, vsc = attn["k_sconv"], attn["v_sconv"]
     if not (
         FAST_DECODE
@@ -1215,7 +1257,7 @@ def _sconv_pair(attn, k, v, conv, mask):
         and ksc.kernel_size == 4
         and vsc.kernel_size == 4
         and k.ndim == 3
-        and k.shape[0] == 1
+        and 1 <= k.shape[0] <= 8
         and k.shape[1] == 1
         and v.shape == k.shape
         and k.dtype == mx.bfloat16
@@ -1224,14 +1266,14 @@ def _sconv_pair(attn, k, v, conv, mask):
         and _gpu_ok()
     ):
         return None
-    width = k.shape[-1]
+    batch, width = k.shape[0], k.shape[-1]
     ks, vs = conv[ksc.conv_idx], conv[vsc.conv_idx]
     kw, vw = ksc["conv"]["weight"], vsc["conv"]["weight"]
     if (
         ks is None
         or vs is None
-        or ks.shape != (1, 3, width)
-        or vs.shape != (1, 3, width)
+        or ks.shape != (batch, 3, width)
+        or vs.shape != (batch, 3, width)
         or ks.dtype != mx.float32
         or vs.dtype != mx.float32
         or kw.ndim != 3
@@ -1260,9 +1302,9 @@ def _sconv_pair(attn, k, v, conv, mask):
     ko, vo, kn, vn = _SCONV_PAIR_KERNEL[0](
         inputs=[k, v, ks, vs, kw, vw, divisor],
         template=[("T", k.dtype)],
-        grid=(2 * width, 1, 1),
+        grid=(2 * width, batch, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[k.shape, v.shape, (1, 3, width), (1, 3, width)],
+        output_shapes=[k.shape, v.shape, (batch, 3, width), (batch, 3, width)],
         output_dtypes=[k.dtype, v.dtype, mx.float32, mx.float32],
     )
     conv[ksc.conv_idx] = kn
@@ -1272,18 +1314,24 @@ def _sconv_pair(attn, k, v, conv, mask):
 
 _COMBINE_SCONV_SRC = r"""
     uint c = thread_position_in_grid.x;
+    uint b = thread_position_in_grid.y;
+    const int B = res_shape[0];
     const int C = res_shape[2];
-    if ((int)c >= C) return;
+    if ((int)b >= B || (int)c >= C) return;
+    size_t eo_base = (size_t)b * K * C;
+    size_t rw_base = (size_t)b * K;
+    size_t st_base = (size_t)b * 3 * C;
+    size_t bc = (size_t)b * C + c;
     float acc = 0.0f;
     for (int k = 0; k < K; ++k) {
-        float p = float(eo[(size_t)k * C + c]) * float(rw[k]);
+        float p = float(eo[eo_base + (size_t)k * C + c]) * float(rw[rw_base + k]);
         acc = acc + p;
     }
     T h = T(acc);
     float xh = float(h);
-    float s0 = state[c];
-    float s1 = state[C + c];
-    float s2 = state[2 * C + c];
+    float s0 = state[st_base + c];
+    float s1 = state[st_base + C + c];
+    float s2 = state[st_base + 2 * C + c];
     float w0 = weight[c * 4 + 0];
     float w1 = weight[c * 4 + 1];
     float w2 = weight[c * 4 + 2];
@@ -1294,10 +1342,10 @@ _COMBINE_SCONV_SRC = r"""
     value = value + s2 * w2;
     value = value + xh * w3;
     T y = T((value + xh) / divisor);
-    out[c] = O(float(res[c]) + float(y));
-    ns[c] = s1;
-    ns[C + c] = s2;
-    ns[2 * C + c] = xh;
+    out[bc] = O(float(res[bc]) + float(y));
+    ns[st_base + c] = s1;
+    ns[st_base + C + c] = s2;
+    ns[st_base + 2 * C + c] = xh;
 """
 _COMBINE_SCONV_KERNEL = []
 _COMBINE_SCONV_DIVISOR = {}
@@ -1315,19 +1363,19 @@ def _combine_sconv_state(sconv, conv, mask, residual):
         and type(sconv) is ShortConvolution
         and sconv.kernel_size == 4
         and residual.ndim == 3
-        and residual.shape[0] == 1
+        and 1 <= residual.shape[0] <= 8
         and residual.shape[1] == 1
         and residual.dtype == mx.float32
         and residual.shape[-1] % 128 == 0
         and _gpu_ok()
     ):
         return None
-    width = residual.shape[-1]
+    batch, width = residual.shape[0], residual.shape[-1]
     state = conv[sconv.conv_idx]
     weight = sconv["conv"]["weight"]
     if (
         state is None
-        or state.shape != (1, 3, width)
+        or state.shape != (batch, 3, width)
         or state.dtype != mx.float32
         or weight.shape != (width, 4, 1)
     ):
@@ -1337,7 +1385,7 @@ def _combine_sconv_state(sconv, conv, mask, residual):
 
 def _combine_sconv(sconv, conv, state, out, weights, residual, dtype):
     """bf16(sum_k out_k * w_k) -> short conv -> residual + conv (dtype), and the
-    next fp32 conv state, in one launch for one plain row."""
+    next fp32 conv state, in one launch for 1 <= B <= 8 plain decode rows."""
     if not _COMBINE_SCONV_KERNEL:
         _COMBINE_SCONV_KERNEL.append(
             mx.fast.metal_kernel(
@@ -1352,13 +1400,13 @@ def _combine_sconv(sconv, conv, state, out, weights, residual, dtype):
     if divisor is None:
         divisor = mx.array(math.sqrt(4 + 1), mx.float32)
         _COMBINE_SCONV_DIVISOR[4] = divisor
-    width = residual.shape[-1]
+    batch, width = residual.shape[0], residual.shape[-1]
     y, ns = _COMBINE_SCONV_KERNEL[0](
         inputs=[out, weights, state, sconv["conv"]["weight"], residual, divisor],
         template=[("T", out.dtype), ("O", dtype), ("K", out.shape[-2])],
-        grid=(width, 1, 1),
+        grid=(width, batch, 1),
         threadgroup=(256, 1, 1),
-        output_shapes=[residual.shape, (1, 3, width)],
+        output_shapes=[residual.shape, (batch, 3, width)],
         output_dtypes=[dtype, mx.float32],
     )
     conv[sconv.conv_idx] = ns
@@ -1535,7 +1583,7 @@ class ShortConvolution(InklingShortConvolution):
             and x.ndim == 3
             and x.dtype == mx.bfloat16
             and self.kernel_size == 4
-            and x.shape[0] <= 4
+            and x.shape[0] <= 8
             and x.shape[1] <= 8
             and x.shape[-1] % 128 == 0
             and (
@@ -1567,7 +1615,7 @@ class ShortConvolution(InklingShortConvolution):
             not self.training
             and x.dtype == mx.bfloat16
             and self.kernel_size == 4
-            and x.shape[0] <= 4
+            and x.shape[0] <= 8
             and x.shape[1] <= 8
             and x.shape[-1] % 128 == 0
             and mx.metal.is_available()
@@ -1840,12 +1888,19 @@ class Attention(nn.Module):
             )
         if not self.is_sliding and cfg.log_scaling_n_floor is not None:
             offset = kv.offset if kv is not None else 0
-            if (
-                FAST_DECODE
-                and FAST_LOG_SKIP
-                and type(offset) is int
-                and 0 <= offset
-                and offset + length <= cfg.log_scaling_n_floor
+            if FAST_DECODE and FAST_LOG_SKIP and (
+                (
+                    type(offset) is int
+                    and 0 <= offset
+                    and offset + length <= cfg.log_scaling_n_floor
+                )
+                or (
+                    type(kv) is BatchKVCache
+                    and getattr(kv, "_right_padding", None) is None
+                    and type(getattr(kv, "_idx", None)) is int
+                    and 0 <= kv._idx
+                    and kv._idx + length <= cfg.log_scaling_n_floor
+                )
             ):
                 # Every position p <= floor: max(p / floor, 1) == 1, log == 0,
                 # tau == 1 exactly, so q and r are unchanged bit for bit.
@@ -1868,7 +1923,11 @@ class Attention(nn.Module):
                 q = (q.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
                 r = (r.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
         q, k, v = (a.transpose(0, 2, 1, 3) for a in (q, k, v))
-        fast = FAST_DECODE and length == 1 and b == 1
+        fast = (
+            FAST_DECODE
+            and length == 1
+            and (b == 1 or (1 < b <= 8 and self.sharding_group is None))
+        )
         fold = (
             FAST_DECODE
             and FAST_FOLD
@@ -1890,7 +1949,13 @@ class Attention(nn.Module):
             and FAST_SLOT
             and not (fast and FAST_SINK)
             and not fold
-            and type(kv) is KVCache
+            and (
+                type(kv) is KVCache
+                or (
+                    type(kv) is BatchKVCache
+                    and getattr(kv, "_right_padding", None) is None
+                )
+            )
         )
         if slot:
             zero_k = mx.zeros((b, self.n_kv, 1, self.head_dim), k.dtype)
@@ -1906,14 +1971,23 @@ class Attention(nn.Module):
             if (
                 fast
                 and FAST_ROLL
-                and type(kv) is RotatingKVCache
-                and kv.keep == 0
-                and k.shape[2] == kv.max_size
-                and 0 < kv._idx < kv.offset
+                and (
+                    (
+                        type(kv) is RotatingKVCache
+                        and kv.keep == 0
+                        and k.shape[2] == kv.max_size
+                        and 0 < kv._idx < kv.offset
+                    )
+                    or (
+                        type(kv) is BatchRotatingKVCache
+                        and kv.rotated
+                        and k.shape[2] == kv.max_size
+                    )
+                )
             ):
                 # Physical slot p holds chronological row (p - _idx) mod S: roll the
                 # mask (heads x S) instead of copying the keys and values.
-                roll = int(kv._idx)
+                roll = int(kv._idx % kv.max_size)
             elif isinstance(kv, RotatingKVCache):
                 k, v = kv._temporal_order(k), kv._temporal_order(v)
             elif isinstance(kv, BatchRotatingKVCache) and kv.rotated:
@@ -1923,7 +1997,7 @@ class Attention(nn.Module):
         kref = k[..., :size, :] if slot else k
         proj = self["rel_proj"].astype(x.dtype)
         mask = None
-        if FAST_DECODE and FAST_MASK and padding is None and not self.training:
+        if FAST_DECODE and FAST_MASK and not self.training:
             if raw_r is not None:
                 mask = _row_mask_raw(
                     raw_r,
@@ -1934,10 +2008,18 @@ class Attention(nn.Module):
                     self.sliding,
                     self.rel_extent,
                     roll,
+                    left_padding=padding,
                 )
             if mask is None:
                 mask = _row_mask_fast(
-                    r, proj, kref, size, self.sliding, self.rel_extent, roll
+                    r,
+                    proj,
+                    kref,
+                    size,
+                    self.sliding,
+                    self.rel_extent,
+                    roll,
+                    left_padding=padding,
                 )
             if mask is not None:
                 roll = 0
@@ -1985,11 +2067,32 @@ class Attention(nn.Module):
         sinks = self["sink_proj"](x)
         if self.sharding_group is not None:
             sinks = sinks[..., self.head_start : self.head_start + self.n_heads]
-        if fast and FAST_SINK:
-            # One row: the sink logit is one value per head, as the fused kernel takes it.
-            out = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=self.head_dim**-0.5, mask=mask, sinks=sinks.reshape(-1)
+        if (
+            fast
+            and FAST_SINK
+            and (
+                b == 1
+                or (
+                    mask is not None
+                    and mask.shape == (b, self.n_heads, 1, size)
+                    and k.shape[2] == size
+                )
             )
+        ):
+            # Fold B into heads so 1 <= B <= 8 decode rows use fused SDPA sinks natively.
+            if b == 1:
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=self.head_dim**-0.5, mask=mask, sinks=sinks.reshape(-1)
+                )
+            else:
+                out = mx.fast.scaled_dot_product_attention(
+                    q.reshape(1, b * self.n_heads, 1, self.head_dim),
+                    k.reshape(1, b * self.n_kv, size, self.head_dim),
+                    v.reshape(1, b * self.n_kv, size, self.head_dim),
+                    scale=self.head_dim**-0.5,
+                    mask=mask.reshape(1, b * self.n_heads, 1, size),
+                    sinks=sinks.reshape(-1),
+                ).reshape(b, self.n_heads, 1, self.head_dim)
             return self._finish(out, x, b, length)
         if fold and mask.shape == (b, q.shape[1], length, k.shape[2]):
             # Fold query rows into heads: folded head h*L+i is query row i of head
@@ -2086,7 +2189,7 @@ class SparseMoE(nn.Module):
             and not self.training
             and self.sharding_group is None
             and hidden.ndim == 3
-            and hidden.shape[0] * hidden.shape[1] == 1
+            and 1 <= hidden.shape[0] * hidden.shape[1] <= 8
             and _gpu_ok()
         ):
             return None
@@ -2221,7 +2324,7 @@ class SparseMoE(nn.Module):
         if self.sharding_group is None:
             if (
                 not self.training
-                and x.shape[0] <= 4
+                and x.shape[0] <= 8
                 and 1 < x.shape[1] <= 8
                 and getattr(self.switch_mlp.down_proj, "mode", None) == "nvfp4"
             ):
@@ -2553,7 +2656,8 @@ class TextModel(nn.Module):
             and not self.training
             and cache
             and x.ndim == 3
-            and x.shape[0] * x.shape[1] == 1
+            and x.shape[1] == 1
+            and x.shape[0] <= 8
         )
         for visit, index in enumerate(self.layer_indices):
             if self.loop is not None and index == self.loop.core_start:

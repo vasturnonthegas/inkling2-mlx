@@ -643,7 +643,23 @@ APC_PRIVATE_PROMPT_KEYS = (
     "_apc_tenant",
     "_apc_image_hash",
     "_apc_semantic_hash",
+    "_stop_token_ids",
+    "_ignore_eos",
 )
+
+
+def _extract_row_stop_options(
+    prompt_kwargs_list: List[Optional[dict]],
+) -> Tuple[List[Optional[set[int]]], List[bool]]:
+    stop_tokens: List[Optional[set[int]]] = []
+    ignore_eos: List[bool] = []
+    for kw in prompt_kwargs_list:
+        raw_stops = kw.get("_stop_token_ids") if kw else None
+        stop_tokens.append(
+            {int(t) for t in raw_stops} if raw_stops is not None else None
+        )
+        ignore_eos.append(bool(kw.get("_ignore_eos", False)) if kw else False)
+    return stop_tokens, ignore_eos
 
 
 def _is_mrope_position_ids_prompt_kwarg(key: str, v: mx.array) -> bool:
@@ -1131,6 +1147,10 @@ class GenerationBatch:
             List[Optional[List[Callable[[mx.array, mx.array], mx.array]]]]
         ] = None,
         thinking_budget_criteria: Optional[List[Any]] = None,
+        row_stop_tokens: Optional[List[Optional[set[int]]]] = None,
+        ignore_eos: Optional[List[bool]] = None,
+        apc_coordinator: Optional["_apc.APCCoordinator"] = None,
+        apc_decode_meta: Optional[List[Optional[dict]]] = None,
     ):
         self.model = model
         self._language_model = getattr(model, "language_model", model)
@@ -1145,6 +1165,28 @@ class GenerationBatch:
         self.greedy_sampling = greedy_sampling
         self.logits_processors = logits_processors or []
         self.thinking_budget_criteria = thinking_budget_criteria or []
+        self.row_stop_tokens = (
+            list(row_stop_tokens)
+            if row_stop_tokens is not None
+            else [None] * len(uids)
+        )
+        self.ignore_eos = (
+            list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
+        )
+        self.row_stop_tokens = (
+            list(row_stop_tokens)
+            if row_stop_tokens is not None
+            else [None] * len(uids)
+        )
+        self.ignore_eos = (
+            list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
+        )
+        self._apc_coordinator = apc_coordinator
+        self._apc_decode_meta = (
+            list(apc_decode_meta)
+            if apc_decode_meta is not None
+            else [None] * len(uids)
+        )
         self.token_context = [list(ctx) for ctx in (token_context or [])]
         self._ensure_token_context()
 
@@ -1240,17 +1282,26 @@ class GenerationBatch:
         logits = logits[:, -1, :]
 
         if self.logits_processors and any(self.logits_processors):
-            last_tokens = inputs.tolist()
-            self._ensure_token_context()
-            for i, token in enumerate(last_tokens):
-                self.token_context[i].append(token)
+            needs_context = any(
+                not getattr(p, "stateless", False)
+                for row_procs in self.logits_processors
+                for p in (row_procs or ())
+            )
+            last_tokens = None
+            if needs_context:
+                last_tokens = inputs.tolist()
+                self._ensure_token_context()
+                for i, token in enumerate(last_tokens):
+                    self.token_context[i].append(token)
 
             processed_logits = []
             for i in range(logits.shape[0]):
                 sample_logits = logits[i : i + 1]
                 processors = self.logits_processors[i] or []
                 for processor in processors:
-                    if hasattr(processor, "process_last_token"):
+                    if getattr(processor, "stateless", False):
+                        sample_logits = processor(None, sample_logits)
+                    elif hasattr(processor, "process_last_token"):
                         sample_logits = processor.process_last_token(
                             last_tokens[i], sample_logits
                         )
@@ -1369,6 +1420,9 @@ class GenerationBatch:
             "token_context",
             "logits_processors",
             "thinking_budget_criteria",
+            "row_stop_tokens",
+            "ignore_eos",
+            "_apc_decode_meta",
         ):
             values = getattr(self, name)
             setattr(row, name, [values[index]] if values else [])
@@ -1423,6 +1477,23 @@ class GenerationBatch:
         self.token_context.extend(other.token_context)
         self.logits_processors.extend(other.logits_processors)
         self.thinking_budget_criteria.extend(other.thinking_budget_criteria)
+        self.row_stop_tokens.extend(
+            other.row_stop_tokens
+            if getattr(other, "row_stop_tokens", None) is not None
+            else [None] * len(other.uids)
+        )
+        self.ignore_eos.extend(
+            other.ignore_eos
+            if getattr(other, "ignore_eos", None) is not None
+            else [False] * len(other.uids)
+        )
+        if self._apc_coordinator is None:
+            self._apc_coordinator = getattr(other, "_apc_coordinator", None)
+        self._apc_decode_meta.extend(
+            other._apc_decode_meta
+            if getattr(other, "_apc_decode_meta", None) is not None
+            else [None] * len(other.uids)
+        )
         self._ensure_logits_processor_slots()
         self._ensure_token_context()
 
@@ -1477,6 +1548,12 @@ class GenerationBatch:
             self.thinking_budget_criteria = [
                 self.thinking_budget_criteria[idx] for idx in keep
             ]
+        if self.row_stop_tokens:
+            self.row_stop_tokens = [self.row_stop_tokens[idx] for idx in keep]
+        if self.ignore_eos:
+            self.ignore_eos = [self.ignore_eos[idx] for idx in keep]
+        if self._apc_decode_meta:
+            self._apc_decode_meta = [self._apc_decode_meta[idx] for idx in keep]
 
         if not keep:
             self.prompt_cache.clear()
@@ -1490,6 +1567,9 @@ class GenerationBatch:
             self.token_context = []
             self.logits_processors = []
             self.thinking_budget_criteria = []
+            self.row_stop_tokens = []
+            self.ignore_eos = []
+            self._apc_decode_meta = []
         else:
             keep_arr = mx.array(keep, mx.int32)
             for c in self.prompt_cache:
@@ -1523,6 +1603,11 @@ class GenerationBatch:
             self._num_tokens[i] += 1
             tok = tokens[i]
             if (
+                i < len(self._apc_decode_meta)
+                and self._apc_decode_meta[i] is not None
+            ):
+                self._apc_decode_meta[i]["token_ids"].append(int(tok))
+            if (
                 i < len(self.thinking_budget_criteria)
                 and self.thinking_budget_criteria[i] is not None
             ):
@@ -1530,7 +1615,15 @@ class GenerationBatch:
                 criteria(tok)
                 forced_next_tokens[i] = criteria.pop_forced_token_id()
 
-            if self.stop_criteria(tok):
+            extra_stops = (
+                self.row_stop_tokens[i] if i < len(self.row_stop_tokens) else None
+            )
+            row_ignore_eos = (
+                bool(self.ignore_eos[i]) if i < len(self.ignore_eos) else False
+            )
+            if (extra_stops is not None and tok in extra_stops) or (
+                not row_ignore_eos and self.stop_criteria(tok)
+            ):
                 finish_reason = "stop"
             elif self._num_tokens[i] >= self.max_tokens[i]:
                 finish_reason = "length"
@@ -1567,6 +1660,39 @@ class GenerationBatch:
             mx.async_eval(self._next_tokens)
 
         if len(keep) < len(self.uids):
+            keep_set = set(keep)
+            finished = [i for i in range(len(self.uids)) if i not in keep_set]
+            if (
+                finished
+                and self._apc_coordinator is not None
+                and self._apc_coordinator.is_checkpoint
+                and getattr(self._apc_coordinator.manager, "_exact_cache_max", 0) >= 4
+                and any(
+                    i < len(self._apc_decode_meta)
+                    and self._apc_decode_meta[i] is not None
+                    for i in finished
+                )
+            ):
+                self._eval_pending_state()
+                for i in finished:
+                    if i >= len(self._apc_decode_meta):
+                        continue
+                    meta = self._apc_decode_meta[i]
+                    if meta is None or not meta.get("token_ids"):
+                        continue
+                    try:
+                        self._apc_coordinator.store_checkpoint(
+                            meta["token_ids"],
+                            self.prompt_cache,
+                            batch_idx=i,
+                            extra_hash=meta.get("extra_hash", 0),
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Post-decode APC checkpoint skipped (uid=%s): %s",
+                            self.uids[i],
+                            exc,
+                        )
             self.filter(keep)
 
         return responses
@@ -1597,6 +1723,10 @@ class GenerationBatch:
         batch.token_context = []
         batch.logits_processors = []
         batch.thinking_budget_criteria = []
+        batch.row_stop_tokens = []
+        batch.ignore_eos = []
+        batch._apc_coordinator = None
+        batch._apc_decode_meta = []
         batch._current_tokens = None
         batch._current_lps = None
         batch._next_tokens = None
@@ -1632,6 +1762,8 @@ class SpeculativeGenerationBatch:
         token_dtype: mx.Dtype = mx.int32,
         greedy_sampling: bool = False,
         thinking_budget_criteria: Optional[List[Any]] = None,
+        row_stop_tokens: Optional[List[Optional[set[int]]]] = None,
+        ignore_eos: Optional[List[bool]] = None,
     ):
         self.model = model
         self.draft_model = draft_model
@@ -1650,6 +1782,14 @@ class SpeculativeGenerationBatch:
         self.token_dtype = token_dtype
         self.greedy_sampling = greedy_sampling
         self.thinking_budget_criteria = thinking_budget_criteria or []
+        self.row_stop_tokens = (
+            list(row_stop_tokens)
+            if row_stop_tokens is not None
+            else [None] * len(uids)
+        )
+        self.ignore_eos = (
+            list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
+        )
         self._num_tokens = [0] * len(uids)
         self._finished = [False] * len(uids)
         self._sent_first = False
@@ -1706,6 +1846,8 @@ class SpeculativeGenerationBatch:
             "_num_tokens",
             "_finished",
             "thinking_budget_criteria",
+            "row_stop_tokens",
+            "ignore_eos",
         ):
             values = getattr(self, name)
             setattr(row, name, [values[index]] if values else [])
@@ -1733,6 +1875,16 @@ class SpeculativeGenerationBatch:
             self._batch_rows.extend(incoming)
             self._pending_first.extend(start + row for row in other._pending_first)
             self.thinking_budget_criteria.extend(other.thinking_budget_criteria)
+            self.row_stop_tokens.extend(
+                other.row_stop_tokens
+                if getattr(other, "row_stop_tokens", None) is not None
+                else [None] * len(other._all_uids)
+            )
+            self.ignore_eos.extend(
+                other.ignore_eos
+                if getattr(other, "ignore_eos", None) is not None
+                else [False] * len(other._all_uids)
+            )
             self._refresh_uids()
             return
         raise RuntimeError("Cannot extend an active speculative generation batch.")
@@ -1796,6 +1948,10 @@ class SpeculativeGenerationBatch:
                 self.thinking_budget_criteria = [
                     self.thinking_budget_criteria[row] for row in rows
                 ]
+            if self.row_stop_tokens:
+                self.row_stop_tokens = [self.row_stop_tokens[row] for row in rows]
+            if self.ignore_eos:
+                self.ignore_eos = [self.ignore_eos[row] for row in rows]
             self._finished = [False] * len(rows)
             self._batch_rows = list(range(len(rows)))
 
@@ -1837,8 +1993,19 @@ class SpeculativeGenerationBatch:
     def cache_states(self):
         return [c.state for c in self.prompt_cache if hasattr(c, "state")]
 
+    def _is_stop_token(self, row: int, token: int) -> bool:
+        extra_stops = (
+            self.row_stop_tokens[row] if row < len(self.row_stop_tokens) else None
+        )
+        row_ignore_eos = (
+            bool(self.ignore_eos[row]) if row < len(self.ignore_eos) else False
+        )
+        return (extra_stops is not None and token in extra_stops) or (
+            not row_ignore_eos and self.stop_criteria(token)
+        )
+
     def _finish_reason(self, row: int, token: int) -> Optional[str]:
-        if self.stop_criteria(token):
+        if self._is_stop_token(row, token):
             return "stop"
         if self._num_tokens[row] >= self.max_tokens[row]:
             return "length"
@@ -1873,7 +2040,7 @@ class SpeculativeGenerationBatch:
         def stop_check(seq_idx, token_id):
             return (
                 self._finished[seq_idx]
-                or self.stop_criteria(token_id)
+                or self._is_stop_token(seq_idx, token_id)
                 or self._num_tokens[seq_idx] >= self.max_tokens[seq_idx]
             )
 
@@ -1980,6 +2147,8 @@ class PromptProcessingBatch:
             List[Optional[List[Callable[[mx.array, mx.array], mx.array]]]]
         ] = None,
         thinking_budget_criteria: Optional[List[Any]] = None,
+        row_stop_tokens: Optional[List[Optional[set[int]]]] = None,
+        ignore_eos: Optional[List[bool]] = None,
         prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
         kv_bits=None,
         kv_key_bits=None,
@@ -2038,6 +2207,14 @@ class PromptProcessingBatch:
 
         self.logits_processors = logits_processors or []
         self.thinking_budget_criteria = thinking_budget_criteria or []
+        self.row_stop_tokens = (
+            list(row_stop_tokens)
+            if row_stop_tokens is not None
+            else [None] * len(uids)
+        )
+        self.ignore_eos = (
+            list(ignore_eos) if ignore_eos is not None else [False] * len(uids)
+        )
         self._token_context = (
             [list(ids) for ids in input_ids]
             if self.logits_processors and any(self.logits_processors)
@@ -2203,6 +2380,8 @@ class PromptProcessingBatch:
             self.max_tokens,
             self.logits_processors,
             self.thinking_budget_criteria,
+            self.row_stop_tokens,
+            self.ignore_eos,
             self._token_context,
             self._left_padding_per_row,
             self._right_pad_per_row,
@@ -2505,9 +2684,12 @@ class PromptProcessingBatch:
                 sample_logits = logits[i : i + 1]
                 processors = self.logits_processors[i] or []
                 for processor in processors:
-                    sample_logits = processor(
-                        mx.array(self._token_context[i]), sample_logits
-                    )
+                    if getattr(processor, "stateless", False):
+                        sample_logits = processor(None, sample_logits)
+                    else:
+                        sample_logits = processor(
+                            mx.array(self._token_context[i]), sample_logits
+                        )
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
 
@@ -2523,16 +2705,20 @@ class PromptProcessingBatch:
         mx.async_eval(first_tokens)
 
         # Roll any right-padding into left-padding so the cache decoded by
-        # GenerationBatch sees a canonical layout.
-        if self._right_pad_per_row is not None and any(self._right_pad_per_row):
-            for c in self.prompt_cache:
-                finalize = getattr(c, "finalize", None)
+        # GenerationBatch sees a canonical layout, and clear left_padding flags
+        # on ArraysCache instances so batched decode skips masked-conv kernels.
+        has_right_pad = bool(self._right_pad_per_row is not None and any(self._right_pad_per_row))
+        for c in self.prompt_cache:
+            finalize = getattr(c, "finalize", None)
+            if has_right_pad:
                 if not callable(finalize):
                     self._apc_harvest_enabled = False
                     self._release_apc_meta_blocks()
                     raise RuntimeError(
                         "APC mixed prefill requires a prompt cache with finalize()"
                     )
+                finalize()
+            elif callable(finalize):
                 finalize()
         if logger.isEnabledFor(logging.DEBUG) and os.environ.get("APC_DEBUG"):
             c0 = self.prompt_cache[0] if self.prompt_cache else None
@@ -2568,9 +2754,30 @@ class PromptProcessingBatch:
                 token_dtype=self._input_ids.dtype,
                 greedy_sampling=self.greedy_sampling,
                 thinking_budget_criteria=list(self.thinking_budget_criteria),
+                row_stop_tokens=list(self.row_stop_tokens),
+                ignore_eos=list(self.ignore_eos),
             )
             compute_logprobs = False
         else:
+            coordinator = getattr(self, "_apc_coordinator", None)
+            apc_decode_meta = None
+            if (
+                coordinator is not None
+                and coordinator.is_checkpoint
+                and getattr(coordinator.manager, "_exact_cache_max", 0) >= 4
+                and self._apc_meta
+            ):
+                apc_decode_meta = [
+                    (
+                        {
+                            "token_ids": list(meta["full_input_ids"]),
+                            "extra_hash": meta.get("extra_hash", 0),
+                        }
+                        if meta is not None
+                        else None
+                    )
+                    for meta in self._apc_meta
+                ]
             gen_batch = GenerationBatch(
                 model=self.model,
                 uids=list(self.uids),
@@ -2584,6 +2791,10 @@ class PromptProcessingBatch:
                 token_context=[list(ctx) for ctx in self._token_context],
                 logits_processors=list(self.logits_processors),
                 thinking_budget_criteria=list(self.thinking_budget_criteria),
+                row_stop_tokens=list(self.row_stop_tokens),
+                ignore_eos=list(self.ignore_eos),
+                apc_coordinator=coordinator,
+                apc_decode_meta=apc_decode_meta,
             )
         gen_batch.compute_logprobs = compute_logprobs
 
@@ -3211,6 +3422,8 @@ class BatchGenerator:
             for i in range(len(sequences))
         ]
 
+        row_stop_tokens, ignore_eos = _extract_row_stop_options(prompt_kwargs_list)
+
         prompt_batch_cls = _generate_module_override(
             "PromptProcessingBatch", PromptProcessingBatch
         )
@@ -3223,6 +3436,8 @@ class BatchGenerator:
             prompt_kwargs=merged_kwargs,
             logits_processors=logits_processors,
             thinking_budget_criteria=thinking_budget_criteria,
+            row_stop_tokens=row_stop_tokens,
+            ignore_eos=ignore_eos,
             prefill_step_size=self._prefill_chunk_size(len(sequences)),
             kv_bits=self.kv_bits,
             kv_key_bits=getattr(self, "kv_key_bits", None),
@@ -3608,6 +3823,8 @@ class BatchGenerator:
             # APC: also harvest cold-prefill prefixes so future requests hit.
             apc_meta = self._build_apc_meta_for_cold(input_ids, prompt_kwargs_list)
 
+            row_stop_tokens, ignore_eos = _extract_row_stop_options(prompt_kwargs_list)
+
             prompt_batch_cls = _generate_module_override(
                 "PromptProcessingBatch", PromptProcessingBatch
             )
@@ -3620,6 +3837,8 @@ class BatchGenerator:
                 prompt_kwargs=merged_kwargs,
                 logits_processors=logits_processors,
                 thinking_budget_criteria=thinking_budget_criteria,
+                row_stop_tokens=row_stop_tokens,
+                ignore_eos=ignore_eos,
                 prefill_step_size=self._prefill_chunk_size(len(sequences)),
                 kv_bits=self.kv_bits,
                 kv_key_bits=getattr(self, "kv_key_bits", None),

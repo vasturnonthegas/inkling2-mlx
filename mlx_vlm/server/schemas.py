@@ -1,5 +1,5 @@
 import os
-from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Required, TypeAlias, TypedDict
@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
 from ..generate import (
     DEFAULT_MAX_TOKENS,
+    DEFAULT_MODEL_PATH,
     DEFAULT_SEED,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_P,
@@ -515,7 +516,7 @@ class OpenAIRequest(ImageProcessingRequest, ContinuationOptions, DistributedOpti
         None,
         description="OpenAI Responses API reasoning configuration.",
     )
-    reasoning_effort: Optional[str] = Field(
+    reasoning_effort: Optional[Union[str, float]] = Field(
         None,
         description="OpenAI-compatible reasoning effort.",
     )
@@ -529,6 +530,10 @@ class OpenAIRequest(ImageProcessingRequest, ContinuationOptions, DistributedOpti
     )
     response_format: Optional[Any] = Field(
         None, description="OpenAI-compatible response_format for structured outputs."
+    )
+    dspark: Optional[bool] = Field(
+        None,
+        description="Per-request override enabling or disabling DSpark/MTP speculative decoding when available.",
     )
     text: Optional[Any] = Field(
         None, description="Responses API text format configuration."
@@ -550,6 +555,10 @@ class OpenAIRequest(ImageProcessingRequest, ContinuationOptions, DistributedOpti
         True, description="Whether to store this response for later retrieval."
     )
     context_management: Optional[List[CompactionControl]] = Field(None, max_length=1)
+    dspark: Optional[bool] = Field(
+        None,
+        description="Per-request override enabling or disabling DSpark/MTP speculative decoding when available.",
+    )
 
 
 class CompactRequest(OpenAIRequest):
@@ -927,7 +936,7 @@ class VLMRequest(ImageProcessingRequest, DistributedOptions):
         None,
         description="OpenAI-compatible reasoning configuration.",
     )
-    reasoning_effort: Optional[str] = Field(
+    reasoning_effort: Optional[Union[str, float]] = Field(
         None,
         description="OpenAI-compatible reasoning effort.",
     )
@@ -950,6 +959,10 @@ class VLMRequest(ImageProcessingRequest, DistributedOptions):
     )
     response_format: Optional[Any] = Field(
         None, description="OpenAI-compatible response_format for structured outputs."
+    )
+    dspark: Optional[bool] = Field(
+        None,
+        description="Per-request override enabling or disabling DSpark/MTP speculative decoding when available.",
     )
 
 
@@ -1116,10 +1129,12 @@ class AnthropicRequest(ImageProcessingRequest):
     )
     logit_bias: Optional[Any] = Field(None, description="Logit bias dict.")
     enable_thinking: Optional[bool] = None
+    reasoning_effort: Optional[Union[str, float]] = None
     thinking_budget: Optional[int] = None
     thinking_start_token: Optional[str] = None
     thinking_end_token: Optional[str] = None
     response_format: Optional[Any] = None
+    dspark: Optional[bool] = None
 
 
 class AnthropicUsage(BaseModel):
@@ -1187,3 +1202,123 @@ class ModelInfo(BaseModel):
 class ModelsResponse(BaseModel):
     object: Literal["list"]
     data: List[ModelInfo]
+
+
+# Raw OpenAI/vLLM-compatible /v1/completions schemas (supports raw token-IDs & tb160)
+
+
+class CompletionRequest(FlexibleBaseModel):
+    model: str = Field(
+        DEFAULT_MODEL_PATH, description="Path or Hugging Face repo id of the model."
+    )
+    prompt: Optional[Union[str, List[int], List[str], List[List[int]]]] = Field(
+        None,
+        description=(
+            "Prompt string, token ID list, list of prompt strings, or list of "
+            "token ID lists."
+        ),
+    )
+    prompt_token_ids: Optional[Union[List[int], List[List[int]]]] = Field(
+        None, description="Optional vLLM-compatible alias for token-ID prompts."
+    )
+    max_tokens: Optional[int] = Field(
+        None, description="Maximum number of tokens to generate per completion."
+    )
+    temperature: Optional[float] = Field(None, description="Sampling temperature.")
+    top_p: Optional[float] = Field(None, description="Top-p nucleus sampling.")
+    top_k: Optional[int] = Field(None, description="Top-k filtering.")
+    min_p: float = Field(0.0, description="Min-p filtering threshold.")
+    seed: Optional[int] = Field(None, description="Random seed.")
+    repetition_penalty: Optional[float] = Field(None, description="Repetition penalty.")
+    repetition_context_size: Optional[int] = Field(None)
+    presence_penalty: Optional[float] = Field(None, description="Presence penalty.")
+    presence_context_size: Optional[int] = Field(None)
+    frequency_penalty: Optional[float] = Field(None, description="Frequency penalty.")
+    frequency_context_size: Optional[int] = Field(None)
+    logit_bias: Optional[Dict[Union[str, int], float]] = Field(None)
+    stream: bool = Field(False, description="Whether to stream completion chunks.")
+    n: int = Field(1, ge=1, le=16, description="Number of completions per prompt.")
+    echo: bool = Field(False, description="Echo prompt text in completion output.")
+    logprobs: Optional[Union[int, bool]] = Field(
+        None,
+        description=(
+            "Number of top logprobs per generated token (0-20), or boolean; "
+            "non-null/true enables chosen-token logprobs."
+        ),
+    )
+    stop: Optional[Union[str, List[str]]] = Field(
+        None, description="Stop string or list of stop strings."
+    )
+    stop_token_ids: Optional[List[int]] = Field(
+        None, description="Per-request stop token IDs."
+    )
+    ignore_eos: bool = Field(
+        False, description="Ignore model EOS tokens (still respects explicit stop_token_ids)."
+    )
+    skip_special_tokens: bool = Field(
+        True, description="Whether to omit special tokens from decoded choice text."
+    )
+    add_special_tokens: Optional[bool] = Field(
+        None, description="Whether to add special tokens when tokenizing string prompts."
+    )
+    include_stop_str_in_output: bool = Field(
+        False, description="Include matched stop string/token text in choice.text."
+    )
+    include_stop_token_in_output: bool = Field(
+        True,
+        description=(
+            "Include terminal stop token ID and logprob in choice.token_ids "
+            "and choice.logprobs (default True for tb160 parity)."
+        ),
+    )
+    dspark: Optional[bool] = Field(
+        None,
+        description="Per-request override enabling or disabling DSpark/MTP speculative decoding when available.",
+    )
+
+    @field_validator("logprobs")
+    @classmethod
+    def _validate_logprobs(cls, v):
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, int):
+            if v < 0 or v > 20:
+                raise ValueError("logprobs must be between 0 and 20")
+            return v
+        raise ValueError("logprobs must be an integer (0-20), bool, or null")
+
+
+class CompletionLogprobs(BaseModel):
+    tokens: List[str] = Field(default_factory=list)
+    token_logprobs: List[Optional[float]] = Field(default_factory=list)
+    top_logprobs: Optional[List[Optional[Dict[str, float]]]] = None
+    text_offset: List[int] = Field(default_factory=list)
+
+
+class CompletionChoice(BaseModel):
+    index: int = 0
+    text: str = ""
+    logprobs: Optional[CompletionLogprobs] = None
+    finish_reason: Optional[str] = None
+    stop_reason: Optional[Union[int, str]] = None
+    token_ids: Optional[List[int]] = None
+    prompt_token_ids: Optional[List[int]] = None
+
+
+class CompletionResponse(BaseModel):
+    id: str
+    object: str = "text_completion"
+    created: int
+    model: str
+    choices: List[CompletionChoice]
+    usage: Optional[UsageStats] = None
+    timings: Optional[GenerationTimings] = None
+
+
+class CompletionStreamChunk(BaseModel):
+    id: str
+    object: str = "text_completion"
+    created: int
+    model: str
+    choices: List[CompletionChoice]
+    usage: Optional[UsageStats] = None

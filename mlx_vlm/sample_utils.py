@@ -152,6 +152,7 @@ def make_logits_processors(
         def logit_bias_processor(_, logits):
             return logits.at[:, indices].add(values)
 
+        logit_bias_processor.stateless = True
         logits_processors.append(logit_bias_processor)
 
     # A unit repetition penalty leaves logits unchanged and needs no processor.

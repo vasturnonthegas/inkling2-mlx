@@ -57,6 +57,7 @@ from .audio import (
     audio_translations_endpoint,
 )
 from .generation import (
+    DEFAULT_BATCH_COALESCE_MS,
     DEFAULT_ENABLE_THINKING,
     DEFAULT_LOG_PROGRESS_INTERVAL,
     DEFAULT_SPECULATIVE_BATCH_COALESCE_MS,
@@ -74,12 +75,15 @@ from .generation import (
     _count_prompt_tokens,
     _get_draft_block_size_from_env,
     _make_cache,
+    get_batch_coalesce_s,
     get_configured_context_limit,
     get_kv_group_size,
     get_kv_quant_scheme,
     get_kv_split_schemes,
     get_log_progress_interval,
     get_max_kv_size,
+    get_max_num_seqs,
+    get_max_sessions,
     get_prefill_step_size,
     get_quantized_kv_bits,
     get_quantized_kv_split_bits,
@@ -97,6 +101,7 @@ from .generation import (
 )
 from .openai import (
     chat_completions_endpoint,
+    completions_endpoint,
     responses_cancel_endpoint,
     responses_delete_endpoint,
     responses_endpoint,
@@ -141,6 +146,11 @@ from .schemas import (
     ChatResponse,
     ChatStreamChoice,
     ChatStreamChunk,
+    CompletionChoice,
+    CompletionLogprobs,
+    CompletionRequest,
+    CompletionResponse,
+    CompletionStreamChunk,
     ContentPartOutputText,
     FlexibleBaseModel,
     GenerationRequest,
